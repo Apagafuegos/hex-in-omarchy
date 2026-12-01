@@ -1,0 +1,160 @@
+#!/bin/bash
+
+# omarchy:summary=Configure Hex as the Omarchy dictation backend
+# omarchy:args=[--background]
+
+set -euo pipefail
+
+background=false
+if [[ ${1:-} == "--background" ]]; then
+  background=true
+elif (($# > 0)); then
+  echo "Usage: omarchy-install-dictation-hex [--background]" >&2
+  exit 1
+fi
+
+hex_bin=""
+if command -v hex >/dev/null 2>&1; then
+  hex_bin=$(command -v hex)
+elif [[ -x "$HOME/.local/bin/hex" ]]; then
+  hex_bin="$HOME/.local/bin/hex"
+fi
+
+if [[ -z $hex_bin ]]; then
+  echo "Hex is not installed. Install Hex first, then re-run this command." >&2
+  exit 1
+fi
+
+# Stop Superwhisper so it does not compete for the microphone or RAM while Hex
+# is active. Leave its package untouched so switching back remains instant.
+if systemctl --user is-active --quiet superwhisper.service 2>/dev/null; then
+  systemctl --user stop superwhisper.service >/dev/null 2>&1 || true
+fi
+if systemctl --user is-enabled --quiet superwhisper.service 2>/dev/null; then
+  systemctl --user disable superwhisper.service >/dev/null 2>&1 || true
+fi
+
+# Start and enable Hex's user service so dictation is ready after login.
+if systemctl --user cat hex.service >/dev/null 2>&1; then
+  systemctl --user reset-failed hex.service >/dev/null 2>&1 || true
+  systemctl --user enable --now hex.service >/dev/null 2>&1
+else
+  "$hex_bin" start >/dev/null 2>&1
+fi
+
+# Switch Omarchy's default dictation backend to Hex.
+if command -v omarchy-dictation-use >/dev/null 2>&1; then
+  omarchy-dictation-use hex
+else
+  mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/defaults"
+  printf 'hex\n' > "${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/defaults/dictation"
+fi
+
+# Update ~/.config/omarchy/shell.json: swap superwhisper.panel -> hex.panel
+# (or add hex.panel to the right section) and hide Hex's duplicate tray item.
+SHELL_JSON="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/shell.json"
+if [[ -f $SHELL_JSON ]]; then
+  cp "$SHELL_JSON" "$SHELL_JSON.bak.$(date +%s)"
+  python3 - "$SHELL_JSON" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+data = json.loads(path.read_text(encoding="utf-8"))
+
+bar = data.setdefault("bar", {})
+layout = bar.setdefault("layout", {})
+sections = ("left", "centerBegin", "center", "centerEnd", "right", "tray")
+
+def entry_id(item):
+    if isinstance(item, str):
+        return item
+    if isinstance(item, dict):
+        return str(item.get("id") or "")
+    return ""
+
+has_hex = False
+replaced_superwhisper = False
+for sec in sections:
+    entries = layout.get(sec)
+    if not isinstance(entries, list):
+        continue
+    for item in entries:
+        if entry_id(item) == "hex.panel":
+            has_hex = True
+
+if not has_hex:
+    for sec in sections:
+        entries = layout.get(sec)
+        if not isinstance(entries, list):
+            continue
+        for i, item in enumerate(entries):
+            if entry_id(item) == "superwhisper.panel":
+                entries[i] = {"id": "hex.panel"}
+                replaced_superwhisper = True
+                has_hex = True
+                break
+        if replaced_superwhisper:
+            break
+else:
+    # Remove superwhisper.panel if hex.panel is already present.
+    for sec in sections:
+        entries = layout.get(sec)
+        if not isinstance(entries, list):
+            continue
+        layout[sec] = [item for item in entries if entry_id(item) != "superwhisper.panel"]
+
+if not has_hex:
+    right = layout.setdefault("right", [])
+    insert_at = len(right)
+    for i, item in enumerate(right):
+        if entry_id(item) in ("omarchy.keyboard-layout", "omarchy.agents", "omarchy.audio"):
+            insert_at = i
+            break
+    right.insert(insert_at, {"id": "hex.panel"})
+
+# Hide Hex's duplicate StatusNotifierItem in omarchy.tray since hex.panel replaces it.
+for sec in sections:
+    entries = layout.get(sec)
+    if not isinstance(entries, list):
+        continue
+    for i, item in enumerate(entries):
+        if entry_id(item) == "omarchy.tray":
+            if isinstance(item, str):
+                item = {"id": "omarchy.tray"}
+                entries[i] = item
+            hidden = item.get("hidden")
+            if not isinstance(hidden, list):
+                hidden = []
+            if "hex" not in hidden:
+                hidden.append("hex")
+            item["hidden"] = hidden
+
+# Make sure hex.panel is not listed in disabledPlugins.
+disabled = data.get("disabledPlugins")
+if isinstance(disabled, list):
+    data["disabledPlugins"] = [p for p in disabled if p != "hex.panel"]
+
+path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+PY
+fi
+
+if command -v omarchy-shell >/dev/null 2>&1; then
+  omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
+fi
+
+if command -v omarchy-restart-hyprctl >/dev/null 2>&1; then
+  omarchy-restart-hyprctl >/dev/null 2>&1 || true
+elif command -v hyprctl >/dev/null 2>&1; then
+  hyprctl reload >/dev/null 2>&1 || true
+fi
+
+if [[ $background == "false" ]] && command -v omarchy-notification-send >/dev/null 2>&1; then
+  hint="Hold Right Alt to dictate, or press Alt + Space to toggle."
+  if command -v omarchy-i18n >/dev/null 2>&1; then
+    translated=$(omarchy-i18n dictation.hint 2>/dev/null || true)
+    [[ -n $translated ]] && hint="$translated"
+  fi
+  omarchy-notification-send -g "" "Hex dictation ready" "$hint" -t 10000 >/dev/null 2>&1 || true
+fi

@@ -1,0 +1,82 @@
+#!/bin/bash
+
+# omarchy:summary=Record dictation using Hex
+# omarchy:args=<start|stop|toggle|cancel>
+
+set -u
+
+resolve_hex() {
+  if command -v hex >/dev/null 2>&1; then
+    command -v hex
+  elif [[ -x "$HOME/.local/bin/hex" ]]; then
+    printf '%s\n' "$HOME/.local/bin/hex"
+  else
+    return 1
+  fi
+}
+
+hex_bin=$(resolve_hex) || {
+  echo "Hex is not installed (expected 'hex' on PATH or ~/.local/bin/hex)." >&2
+  exit 1
+}
+
+notify_panel() {
+  if command -v omarchy-shell >/dev/null 2>&1; then
+    omarchy-shell hex refresh >/dev/null 2>&1 &
+  fi
+}
+
+ensure_running() {
+  if "$hex_bin" status --json >/dev/null 2>&1; then
+    return 0
+  fi
+
+  if systemctl --user cat hex.service >/dev/null 2>&1; then
+    systemctl --user reset-failed hex.service >/dev/null 2>&1 || true
+    systemctl --user start hex.service >/dev/null 2>&1 || true
+  else
+    "$hex_bin" start >/dev/null 2>&1 || true
+  fi
+
+  local attempt
+  for ((attempt = 0; attempt < 40; attempt++)); do
+    if "$hex_bin" status --json >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.15
+  done
+
+  echo "Hex service did not become ready in time." >&2
+  return 1
+}
+
+case "${1:-}" in
+  start)
+    ensure_running || exit 1
+    "$hex_bin" dictation start >/dev/null
+    notify_panel
+    ;;
+  stop)
+    if ! "$hex_bin" status --json >/dev/null 2>&1; then
+      exit 0
+    fi
+    "$hex_bin" dictation stop >/dev/null
+    notify_panel
+    ;;
+  toggle)
+    ensure_running || exit 1
+    "$hex_bin" dictation toggle >/dev/null
+    notify_panel
+    ;;
+  cancel)
+    if ! "$hex_bin" status --json >/dev/null 2>&1; then
+      exit 0
+    fi
+    "$hex_bin" dictation cancel >/dev/null
+    notify_panel
+    ;;
+  *)
+    echo "Usage: omarchy-dictation-hex <start|stop|toggle|cancel>" >&2
+    exit 1
+    ;;
+esac

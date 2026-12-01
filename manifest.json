@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "id": "hex.panel",
+  "name": "Hex",
+  "version": "1.0.0",
+  "author": "Apagafuegos",
+  "license": "MIT",
+  "description": "Hex local dictation status, model and language switcher, microphone selector, last dictation, and quick controls in the Omarchy bar.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Hex",
+    "description": "Live Hex dictation status, model/language/microphone switching, last dictation card, and quick access to history and settings.",
+    "category": "Status",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "iconSize": 18
+    },
+    "schema": [
+      {
+        "key": "iconSize",
+        "type": "integer",
+        "label": "Icon size",
+        "min": 10,
+        "max": 24,
+        "step": 1,
+        "defaultValue": 18
+      }
+    ]
+  }
+}
