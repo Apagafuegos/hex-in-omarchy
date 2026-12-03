@@ -283,6 +283,20 @@ def main() -> int:
         assert len(copied) > 2000 and copied.startswith("word ")
         checks += 1
 
+        # 8b. Short (non-truncated) dictation is also copied via stdin helper
+        p_copy = run_status(
+            fake_hex,
+            "idle",
+            ["--copy-last"],
+            extra_env={
+                "PATH": f"{tmp_path}:{os.environ.get('PATH', '')}",
+                "FAKE_CLIPBOARD_FILE": str(clip_file),
+            },
+        )
+        assert p_copy.returncode == 0
+        assert clip_file.read_text(encoding="utf-8") == "Hola mundo desde Hex"
+        checks += 1
+
         # 9. Markup-shaped input preserved safely as plain string
         p = run_status(fake_hex, "markup")
         assert p.returncode == 0

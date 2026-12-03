@@ -245,10 +245,9 @@ Item {
 
   function copyLast() {
     if (!last || !last.text) return
-    if (last.truncated)
-      Quickshell.execDetached(["python3", helperPath, "--copy-last"])
-    else
-      Quickshell.execDetached(["wl-copy", "--", String(last.text)])
+    // Always copy via the helper, which feeds wl-copy over stdin so the
+    // transcript never appears in process arguments (visible in /proc).
+    Quickshell.execDetached(["python3", helperPath, "--copy-last"])
     copied = true
     copiedTimer.restart()
   }

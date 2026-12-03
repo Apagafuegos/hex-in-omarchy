@@ -26,6 +26,11 @@ assert text_blocks, "expected Text elements in Panel.qml"
 for idx, block in enumerate(text_blocks):
     assert "textFormat: Text.PlainText" in block, f"Text block #{idx + 1} missing textFormat: Text.PlainText:\n{block}"
 
+# Static privacy check: dictation text must never be passed to wl-copy as a process
+# argument (visible to other local users via /proc); copying goes through status.py stdin.
+service_src = (ROOT / "Service.qml").read_text(encoding="utf-8")
+assert '"wl-copy"' not in service_src, "Service.qml must not invoke wl-copy directly; use status.py --copy-last"
+
 env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
 env.pop("WAYLAND_DISPLAY", None)
 env.pop("DISPLAY", None)
