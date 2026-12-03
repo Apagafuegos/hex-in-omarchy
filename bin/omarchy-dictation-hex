@@ -31,12 +31,8 @@ ensure_running() {
     return 0
   fi
 
-  if systemctl --user cat hex.service >/dev/null 2>&1; then
-    systemctl --user reset-failed hex.service >/dev/null 2>&1 || true
-    systemctl --user start hex.service >/dev/null 2>&1 || true
-  else
-    "$hex_bin" start >/dev/null 2>&1 || true
-  fi
+  # `hex start` launches hex.service when present and waits for it to answer.
+  "$hex_bin" start >/dev/null 2>&1 || true
 
   local attempt
   for ((attempt = 0; attempt < 40; attempt++)); do

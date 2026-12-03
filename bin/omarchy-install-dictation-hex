@@ -25,22 +25,9 @@ if [[ -z $hex_bin ]]; then
   exit 1
 fi
 
-# Stop Superwhisper so it does not compete for the microphone or RAM while Hex
-# is active. Leave its package untouched so switching back remains instant.
-if systemctl --user is-active --quiet superwhisper.service 2>/dev/null; then
-  systemctl --user stop superwhisper.service >/dev/null 2>&1 || true
-fi
-if systemctl --user is-enabled --quiet superwhisper.service 2>/dev/null; then
-  systemctl --user disable superwhisper.service >/dev/null 2>&1 || true
-fi
-
-# Start and enable Hex's user service so dictation is ready after login.
-if systemctl --user cat hex.service >/dev/null 2>&1; then
-  systemctl --user reset-failed hex.service >/dev/null 2>&1 || true
-  systemctl --user enable --now hex.service >/dev/null 2>&1
-else
-  "$hex_bin" start >/dev/null 2>&1
-fi
+# Start Hex and keep it launching at login so dictation is ready after login.
+"$hex_bin" launch-at-login on >/dev/null 2>&1 || true
+"$hex_bin" start >/dev/null 2>&1
 
 # Switch Omarchy's default dictation backend to Hex.
 if command -v omarchy-dictation-use >/dev/null 2>&1; then

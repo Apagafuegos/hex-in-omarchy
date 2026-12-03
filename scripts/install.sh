@@ -37,19 +37,24 @@ USAGE
   esac
 done
 
-echo "==> Installing hex.panel to $PLUGIN_DIR"
-mkdir -p "$PLUGIN_DIR/i18n"
-# Copy files (no symlinks) so `omarchy plugin validate` accepts the installed plugin.
-install -m 0644 "$REPO_DIR/manifest.json" "$PLUGIN_DIR/manifest.json"
-install -m 0644 "$REPO_DIR/LICENSE" "$PLUGIN_DIR/LICENSE"
-install -m 0644 "$REPO_DIR/README.md" "$PLUGIN_DIR/README.md"
-install -m 0644 "$REPO_DIR/Panel.qml" "$PLUGIN_DIR/Panel.qml"
-install -m 0644 "$REPO_DIR/Service.qml" "$PLUGIN_DIR/Service.qml"
-install -m 0644 "$REPO_DIR/HexGlyph.qml" "$PLUGIN_DIR/HexGlyph.qml"
-install -m 0644 "$REPO_DIR/Model.js" "$PLUGIN_DIR/Model.js"
-install -m 0755 "$REPO_DIR/status.py" "$PLUGIN_DIR/status.py"
-install -m 0644 "$REPO_DIR/i18n/en.json" "$PLUGIN_DIR/i18n/en.json"
-install -m 0644 "$REPO_DIR/i18n/es.json" "$PLUGIN_DIR/i18n/es.json"
+if [[ -d $PLUGIN_DIR && $(cd -- "$PLUGIN_DIR" && pwd -P) == "$(cd -- "$REPO_DIR" && pwd -P)" ]]; then
+  # Running from the copy `omarchy plugin add` installed: the widget is already in place.
+  echo "==> hex.panel already installed at $PLUGIN_DIR"
+else
+  echo "==> Installing hex.panel to $PLUGIN_DIR"
+  mkdir -p "$PLUGIN_DIR/i18n"
+  # Copy files (no symlinks) so `omarchy plugin validate` accepts the installed plugin.
+  install -m 0644 "$REPO_DIR/manifest.json" "$PLUGIN_DIR/manifest.json"
+  install -m 0644 "$REPO_DIR/LICENSE" "$PLUGIN_DIR/LICENSE"
+  install -m 0644 "$REPO_DIR/README.md" "$PLUGIN_DIR/README.md"
+  install -m 0644 "$REPO_DIR/Panel.qml" "$PLUGIN_DIR/Panel.qml"
+  install -m 0644 "$REPO_DIR/Service.qml" "$PLUGIN_DIR/Service.qml"
+  install -m 0644 "$REPO_DIR/HexGlyph.qml" "$PLUGIN_DIR/HexGlyph.qml"
+  install -m 0644 "$REPO_DIR/Model.js" "$PLUGIN_DIR/Model.js"
+  install -m 0755 "$REPO_DIR/status.py" "$PLUGIN_DIR/status.py"
+  install -m 0644 "$REPO_DIR/i18n/en.json" "$PLUGIN_DIR/i18n/en.json"
+  install -m 0644 "$REPO_DIR/i18n/es.json" "$PLUGIN_DIR/i18n/es.json"
+fi
 
 if command -v omarchy-plugin-validate >/dev/null 2>&1; then
   omarchy-plugin-validate "$PLUGIN_DIR"

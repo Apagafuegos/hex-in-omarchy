@@ -40,7 +40,6 @@ Scope {
     }
 
     var svc = widget.service
-    svc.serviceControl = "/bin/true"
     svc.cli = "/bin/true"
 
     // 1. Apply running snapshot with history and verify rows

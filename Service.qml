@@ -37,8 +37,6 @@ Item {
 
   property string cli: Quickshell.env("HOME") + "/.local/bin/hex"
   property string serviceUnit: "hex.service"
-  // Replaced by the QML test harness so tests never touch systemd.
-  property string serviceControl: "systemctl"
 
   property int _snapshotSeq: 0
   property int _inFlightSnapshot: 0
@@ -143,10 +141,9 @@ Item {
   function setPower(on) {
     if (powerBusy || powerProcess.running) return
     _desiredRunning = on ? 1 : 0
-    powerProcess.command = on
-      ? ["sh", "-c", '"$0" --user reset-failed "$1" 2>/dev/null; exec "$0" --user start "$1"',
-         serviceControl, serviceUnit]
-      : [serviceControl, "--user", "stop", serviceUnit]
+    // Hex owns its service lifecycle: `start` brings up hex.service and waits
+    // until it answers; `quit --force` stops it even mid-recording.
+    powerProcess.command = on ? [cli, "start"] : [cli, "quit", "--force"]
     powerProcess.running = true
     powerDeadline.restart()
   }

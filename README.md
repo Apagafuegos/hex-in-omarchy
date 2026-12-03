@@ -29,27 +29,25 @@ Native [Omarchy](https://omarchy.org/) desktop integration for [Hex](https://hex
 
 ## Installation
 
-### Full Integration (Recommended)
-
-Installs the bar panel, dictation adapters, Omarchy menu entry, and activates Hex as your default dictation backend:
-
-```bash
-git clone https://github.com/Apagafuegos/hex-in-omarchy.git
-cd hex-in-omarchy
-./scripts/install.sh
-```
-
-Options:
-- `./scripts/install.sh --plugin-only` — install only the Quickshell bar widget (`~/.config/omarchy/plugins/hex.panel`)
-- `./scripts/install.sh --no-activate` — install all files without switching your active dictation backend yet
-
-### Plugin Only via `omarchy plugin add`
-
-Because `manifest.json` lives at the repository root, you can also install the bar widget directly with Omarchy's plugin manager:
+Install and enable the bar widget with Omarchy's plugin manager:
 
 ```bash
 omarchy plugin add https://github.com/Apagafuegos/hex-in-omarchy.git --enable
 ```
+
+### Optional: Omarchy dictation integration
+
+To also use Hex for Omarchy's dictation shortcuts and menu, run the bundled installer from the installed plugin. It adds the dictation adapters, the Omarchy menu entry, and makes Hex your default dictation backend:
+
+```bash
+~/.config/omarchy/plugins/hex.panel/scripts/install.sh
+```
+
+Options:
+- `--no-activate` — install all files without switching your active dictation backend yet
+- `--plugin-only` — when run from a separate checkout, install only the bar widget (`~/.config/omarchy/plugins/hex.panel`)
+
+Switching to Hex stops any Superwhisper recording but leaves Superwhisper installed, so switching back stays instant. To remove it entirely, run `omarchy-remove-dictation-superwhisper`.
 
 ## IPC & Shortcuts
 
@@ -74,10 +72,18 @@ python3 tests/qml_logic.py
 
 ## Uninstall
 
+If you only installed the bar widget:
+
 ```bash
-./scripts/uninstall.sh
+omarchy plugin remove hex.panel
+```
+
+If you also ran the dictation integration installer, run its uninstaller instead. It removes the widget, the dictation adapters, and the menu entry:
+
+```bash
+~/.config/omarchy/plugins/hex.panel/scripts/uninstall.sh
 # Or also switch back to Superwhisper:
-./scripts/uninstall.sh --restore-superwhisper
+~/.config/omarchy/plugins/hex.panel/scripts/uninstall.sh --restore-superwhisper
 ```
 
 ## License
