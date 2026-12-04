@@ -64,43 +64,55 @@ mode, shell_path, menu_path, restore = sys.argv[1], Path(sys.argv[2]), Path(sys.
 #
 # How a config file is replaced:
 #   * Symlinks are resolved first, so the real file is updated and the user's
-#     link stays a link.
-#   * The live file is opened once and fingerprinted: inode, size, mtime,
-#     owner, group, mode, access ACL and exact bytes. The change is built from
-#     those bytes.
-#   * The replacement is staged in the same directory and given the
-#     fingerprinted owner, group, ACL and mode while it is still empty, so its
-#     contents are never readable by anyone who cannot read the live file. If
-#     any of that cannot be read or reproduced exactly, nothing is changed.
-#   * Every move of the live path is one renameat2(RENAME_EXCHANGE), and what it
-#     swapped out is judged afterwards, never beforehand. If the file that came
-#     out is not exactly the fingerprinted one (contents or access changed, or
-#     it was replaced), it is a newer save: it is swapped straight back in, and
-#     whatever that second swap brings out is judged the same way, until the
-#     newest save is live again. Then the change is rebuilt from it.
-#   * Nothing anyone else wrote is deleted or left under a temporary name: the
-#     swapped-out original and any superseded save are kept as
-#     <name>.bak.<timestamp>, untouched.
+#     link stays a link. Directory operations are pinned to the resolved parent
+#     directory descriptor with O_NOFOLLOW.
+#   * The live file is opened once and fingerprinted: inode, size, mtime, link
+#     count, owner, group, mode, access ACL and exact bytes. The change is
+#     built from those bytes.
+#   * Staging stays strictly private inside a 0700 (no access ACL) staging
+#     directory with an owner-only (no group/other/ACL) file until post-swap
+#     verification proves the displaced live file was unchanged. Even under a
+#     concurrent access revocation, staged bytes are never readable under an
+#     earlier ACL or broader mode.
+#   * Termination signals (SIGINT/SIGTERM/SIGHUP) are deferred across the
+#     atomic exchange, verification, access application and recovery window.
+#     After a pre-check, renameat2(RENAME_EXCHANGE) swaps the private staged
+#     file into place and judges what came out. If verification fails, raises
+#     an error, sees a pending termination signal, or applying checked access
+#     fails, the prior live revision is swapped straight back into place (never
+#     demoted to a backup while leaving an uncommitted revision live), and any
+#     still-newer save that landed meanwhile stays live.
+#   * Nothing anyone else wrote is deleted or left under a temporary name: once
+#     committed, the untouched original (or any superseded concurrent save) is
+#     kept as <name>.bak.<timestamp>.
+import contextlib
 import ctypes
 import errno
 import os
 import secrets
+import signal
 import stat
 import time
 from pathlib import Path
 
 ACL_XATTR = "system.posix_acl_access"
-_AT_FDCWD = -100
+DEFAULT_ACL_XATTR = "system.posix_acl_default"
+_STAGE_NAME = "staged"
 _RENAME_EXCHANGE = 2
 _MAX_SWAPS = 1000
 _NO_ACL = {errno.ENODATA, errno.EOPNOTSUPP, errno.ENOTSUP}
 _NO_EXCHANGE = {errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP}
+_TERM_SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
 _UNREADABLE = object()
 _LIBC = ctypes.CDLL(None, use_errno=True)
 
 
 class ConfigChanged(Exception):
     """The live file changed while an update was being prepared or published."""
+
+
+class _Interrupted(Exception):
+    """A termination signal arrived before the swap committed."""
 
 
 def _fail(path, why):
@@ -112,22 +124,31 @@ def _resolve(path):
     return Path(os.path.realpath(path))
 
 
-def _exchange(a, b):
+@contextlib.contextmanager
+def _defer_term_signals():
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, _TERM_SIGNALS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+
+
+def _term_signal_pending():
+    return bool(signal.sigpending() & _TERM_SIGNALS)
+
+
+def _exchange(dir_fd_a, name_a, dir_fd_b, name_b):
     """Atomically swap two directory entries (Linux renameat2 RENAME_EXCHANGE)."""
     renameat2 = getattr(_LIBC, "renameat2", None)
     if renameat2 is None:
         raise OSError(errno.ENOSYS, "renameat2 is not available")
-    if renameat2(_AT_FDCWD, os.fsencode(a), _AT_FDCWD, os.fsencode(b), _RENAME_EXCHANGE) != 0:
+    if renameat2(dir_fd_a, os.fsencode(name_a), dir_fd_b, os.fsencode(name_b), _RENAME_EXCHANGE) != 0:
         err = ctypes.get_errno()
-        raise OSError(err, os.strerror(err), str(a))
+        raise OSError(err, os.strerror(err), str(name_b))
 
 
-def _fsync_dir(directory):
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+def _fsync_dir_fd(dir_fd):
+    os.fsync(dir_fd)
 
 
 def _read_all(fd):
@@ -147,8 +168,8 @@ def _write_all(fd, data):
 
 
 def _state(st):
-    """Identity, revision and access as stat reports them."""
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_uid, st.st_gid, st.st_mode)
+    """Identity, revision, link count and access as stat reports them."""
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_uid, st.st_gid, st.st_mode, st.st_nlink)
 
 
 def _read_acl(fd, label, strict=True):
@@ -162,9 +183,25 @@ def _read_acl(fd, label, strict=True):
         return _UNREADABLE
 
 
+def _reset_private(fd):
+    """Best-effort return an fd to owner-only 0600 with no access ACL."""
+    try:
+        os.removexattr(fd, ACL_XATTR)
+    except OSError:
+        pass
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    try:
+        os.fchown(fd, -1, os.getegid())
+    except OSError:
+        pass
+
+
 class _Entry:
-    """A file held open, fingerprinted when taken: identity, revision, owner,
-    group, mode, access ACL and exact bytes."""
+    """A file held open, fingerprinted when taken: identity, revision, link count,
+    owner, group, mode, access ACL and exact bytes."""
 
     def __init__(self, fd, label, strict=True):
         self.fd, self.label = fd, label
@@ -173,33 +210,41 @@ class _Entry:
         self.data = _read_all(fd)
 
     @classmethod
-    def take(cls, path, strict=True):
-        """Open and fingerprint the regular file at `path`; None if there is none."""
+    def take(cls, dir_fd, name, label, strict=True):
+        """Open and fingerprint the regular file `name` in `dir_fd`; None if absent."""
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
         except FileNotFoundError:
             return None
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise _NotRegular()
-            entry = cls(fd, path, strict)
+            entry = cls(fd, label, strict)
         except BaseException:
             os.close(fd)
             raise
-        if _state(os.fstat(fd)) != _state(entry.stat):  # written to while being read
+        after = os.fstat(fd)
+        after_acl = _read_acl(fd, label, strict)
+        if (
+            after.st_nlink == 0
+            or _state(after) != _state(entry.stat)
+            or after.st_ctime_ns != entry.stat.st_ctime_ns
+            or after_acl is _UNREADABLE
+            or after_acl != entry.acl
+        ):
             entry.close()
-            raise ConfigChanged(str(path))
+            raise ConfigChanged(str(label))
         return entry
 
     @classmethod
-    def taken_out(cls, path):
-        """Fingerprint whatever a swap just moved to `path`.
+    def taken_out(cls, dir_fd, name, label):
+        """Fingerprint whatever a swap moved to `name` in `dir_fd`.
 
         A regular file is held open like the original. Anything else (or a
         file still being written) is fingerprinted by what lstat reports."""
         for _ in range(5):
             try:
-                entry = cls.take(path, strict=False)
+                entry = cls.take(dir_fd, name, label, strict=False)
             except ConfigChanged:
                 continue
             except (_NotRegular, OSError):
@@ -207,22 +252,39 @@ class _Entry:
             if entry is not None:
                 return entry
             break
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except OSError:
+            return None
         entry = cls.__new__(cls)
-        entry.fd, entry.label, entry.acl, entry.data = None, path, None, None
-        entry.stat = os.lstat(path)
+        entry.fd, entry.label, entry.acl, entry.data = None, label, _UNREADABLE, None
+        entry.stat = st
         return entry
 
-    def matches(self, st):
+    def matches(self, st, strict=False):
         """True if `st` (an lstat) is this file and nothing about it changed since it was taken."""
         if self.fd is None:
             return _state(st) == _state(self.stat)
         if (st.st_dev, st.st_ino) != (self.stat.st_dev, self.stat.st_ino):
             return False
-        return (
-            _state(os.fstat(self.fd)) == _state(self.stat)
-            and _read_acl(self.fd, self.label, strict=False) == self.acl
-            and _read_all(self.fd) == self.data
-        )
+        if _state(os.fstat(self.fd)) != _state(self.stat):
+            return False
+        cur_acl = _read_acl(self.fd, self.label, strict=strict)
+        if cur_acl is _UNREADABLE or self.acl is _UNREADABLE or cur_acl != self.acl:
+            return False
+        return _read_all(self.fd) == self.data
+
+    def refresh_access(self):
+        """Update expected access metadata after our own best-effort reset to private."""
+        if self.fd is None:
+            return
+        try:
+            cur_st = os.fstat(self.fd)
+            if cur_st.st_size == self.stat.st_size and cur_st.st_mtime_ns == self.stat.st_mtime_ns and _read_all(self.fd) == self.data:
+                self.stat = cur_st
+                self.acl = _read_acl(self.fd, self.label, strict=False)
+        except OSError:
+            pass
 
     def close(self):
         if self.fd is not None:
@@ -235,22 +297,34 @@ class _NotRegular(Exception):
 
 
 class _Snapshot:
-    """The live file as the change is built from it (or its absence)."""
+    """The live file as the change is built from it (or its absence), pinned to its parent directory."""
 
     def __init__(self, target, attempts=5):
         self.target = target
-        for _ in range(attempts):
-            try:
-                self.entry = _Entry.take(target)
-                return
-            except _NotRegular:
-                _fail(target, "is not a regular file")
-            except ConfigChanged:
-                continue
-            except OSError as exc:
-                if exc.errno != errno.ELOOP:  # ELOOP: became a symlink after it was resolved
-                    raise
-        _fail(target, "kept changing while it was being read")
+        self.name = target.name
+        self.dir_fd = None
+        self.entry = None
+        try:
+            self.dir_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return
+        try:
+            for _ in range(attempts):
+                try:
+                    self.entry = _Entry.take(self.dir_fd, self.name, target)
+                    return
+                except _NotRegular:
+                    _fail(target, "is not a regular file")
+                except ConfigChanged:
+                    continue
+                except OSError as exc:
+                    if exc.errno != errno.ELOOP:  # ELOOP: became a symlink after it was resolved
+                        raise
+            _fail(target, "kept changing while it was being read")
+        except BaseException:
+            os.close(self.dir_fd)
+            self.dir_fd = None
+            raise
 
     @property
     def stat(self):
@@ -267,88 +341,170 @@ class _Snapshot:
     def close(self):
         if self.entry:
             self.entry.close()
+            self.entry = None
+        if self.dir_fd is not None:
+            os.close(self.dir_fd)
+            self.dir_fd = None
 
 
-def _create_temp(directory, name, mode):
+def _open_private_stage_dir(target_dir_fd, target, keep_default_acl=False):
+    """Create a private 0700 staging directory with no access ACL inside `target_dir_fd`."""
+    name = target.name
     for _ in range(100):
-        tmp = directory / f".{name}.{secrets.token_hex(6)}.tmp"
+        stage_name = f".{name}.stage.{secrets.token_hex(6)}"
         try:
-            return os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode), tmp
+            os.mkdir(stage_name, 0o700, dir_fd=target_dir_fd)
         except FileExistsError:
             continue
-    raise FileExistsError(f"no free temporary name in {directory}")
+        stage_fd = None
+        try:
+            stage_fd = os.open(
+                stage_name,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=target_dir_fd,
+            )
+            try:
+                os.removexattr(stage_fd, ACL_XATTR)
+            except OSError as exc:
+                if exc.errno not in _NO_ACL:
+                    raise
+            if not keep_default_acl:
+                try:
+                    os.removexattr(stage_fd, DEFAULT_ACL_XATTR)
+                except OSError as exc:
+                    if exc.errno not in _NO_ACL:
+                        raise
+            os.fchmod(stage_fd, 0o700)
+            st = os.fstat(stage_fd)
+            if (
+                st.st_uid != os.geteuid()
+                or stat.S_IMODE(st.st_mode) != 0o700
+                or _read_acl(stage_fd, target) is not None
+            ):
+                _fail(target, "a private staging directory could not be created")
+            return stage_fd, stage_name
+        except BaseException:
+            if stage_fd is not None:
+                os.close(stage_fd)
+            try:
+                os.rmdir(stage_name, dir_fd=target_dir_fd)
+            except OSError:
+                pass
+            raise
+    raise FileExistsError(f"no free staging directory name for {target}")
 
 
 def _copy_access(fd, snap):
-    """Give the still-empty staged file exactly the fingerprinted owner, group, ACL and mode.
-
-    The staged file starts 0600, so every step only moves it towards the live
-    file's access, never past it. Anything that cannot be reproduced exactly
-    aborts the update instead of leaving different access behind.
-    """
+    """Apply the verified snapshot's exact owner, group, ACL and mode to `fd`."""
     src, acl = snap.entry.stat, snap.entry.acl
     try:
         os.fchown(fd, src.st_uid, src.st_gid)
         if acl is not None:
-            # One step: sets the ACL and the matching permission bits together.
+            # One step: sets the ACL and the matching rwx permission bits together.
             os.setxattr(fd, ACL_XATTR, acl)
+            if stat.S_IMODE(src.st_mode) & 0o7000:
+                os.fchmod(fd, stat.S_IMODE(src.st_mode))
         else:
             try:
-                os.removexattr(fd, ACL_XATTR)  # drop an ACL inherited from the directory
+                os.removexattr(fd, ACL_XATTR)
             except OSError as exc:
                 if exc.errno not in _NO_ACL:
                     raise
             os.fchmod(fd, stat.S_IMODE(src.st_mode))
     except OSError as exc:
+        _reset_private(fd)
         _fail(snap.target, f"its owner, group, mode and ACL could not be reproduced ({exc.strerror})")
     st = os.fstat(fd)
     if (
         (st.st_uid, st.st_gid) != (src.st_uid, src.st_gid)
-        or stat.S_IMODE(st.st_mode) & 0o777 != stat.S_IMODE(src.st_mode) & 0o777
+        or stat.S_IMODE(st.st_mode) != stat.S_IMODE(src.st_mode)
         or _read_acl(fd, snap.target) != acl
     ):
+        _reset_private(fd)
         _fail(snap.target, "its owner, group, mode and ACL could not be reproduced exactly")
 
 
 def _stage(snap, data):
-    """Write `data` to a new file beside the target, with the target's access set first.
+    """Write `data` into a strictly private staging directory beside the target.
 
-    Returns the staged file's path and its fingerprint."""
-    directory, name = snap.target.parent, snap.target.name
-    if snap.stat is None:
-        # A brand-new file gets what any newly created file there would get
-        # (umask or the directory's default ACL).
-        fd, tmp = _create_temp(directory, name, 0o666)
-    else:
-        fd, tmp = _create_temp(directory, name, 0o600)
+    For existing files, the staged file stays owner-only (no group/other/ACL)
+    throughout staging and the atomic swap; checked access is applied only
+    after post-swap verification confirms the displaced live file was unchanged.
+    """
+    is_new = snap.stat is None
+    stage_fd, stage_name = _open_private_stage_dir(snap.dir_fd, snap.target, keep_default_acl=is_new)
+    fd = None
+    created = False
     try:
-        if snap.stat is not None:
-            _copy_access(fd, snap)
+        open_mode = 0o666 if is_new else 0o600
+        fd = os.open(
+            _STAGE_NAME,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            open_mode,
+            dir_fd=stage_fd,
+        )
+        created = True
+        if not is_new:
+            try:
+                os.removexattr(fd, ACL_XATTR)
+            except OSError as exc:
+                if exc.errno not in _NO_ACL:
+                    raise
+            os.fchmod(fd, 0o600)
+            st = os.fstat(fd)
+            if (
+                st.st_uid != os.geteuid()
+                or stat.S_IMODE(st.st_mode) != 0o600
+                or _read_acl(fd, snap.target) is not None
+            ):
+                _fail(snap.target, "staged file could not be kept private")
         _write_all(fd, data)
         os.fsync(fd)
-        return tmp, _Entry(fd, tmp)
+        if not is_new:
+            private_mode = stat.S_IMODE(snap.stat.st_mode) & 0o600
+            try:
+                if snap.stat.st_uid != os.geteuid():
+                    os.fchown(fd, snap.stat.st_uid, os.getegid())
+                if private_mode != 0o600:
+                    os.fchmod(fd, private_mode)
+            except OSError as exc:
+                _fail(snap.target, f"its owner, group, mode and ACL could not be reproduced ({exc.strerror})")
+        return stage_fd, stage_name, _Entry(fd, snap.target)
     except BaseException:
-        os.close(fd)
-        os.unlink(tmp)
+        if fd is not None:
+            os.close(fd)
+        if created:
+            try:
+                os.unlink(_STAGE_NAME, dir_fd=stage_fd)
+            except OSError:
+                pass
+        os.close(stage_fd)
+        try:
+            os.rmdir(stage_name, dir_fd=snap.dir_fd)
+        except OSError:
+            pass
         raise
 
 
-def _keep_as_backup(path, target):
+def _keep_as_backup(stage_fd, stage_entry, target_dir_fd, target):
     stamp = int(time.time())
     for n in range(1000):
-        backup = target.with_name(f"{target.name}.bak.{stamp}" + (f".{n}" if n else ""))
+        backup_name = f"{target.name}.bak.{stamp}" + (f".{n}" if n else "")
         try:
-            os.link(path, backup)
+            os.link(stage_entry, backup_name, src_dir_fd=stage_fd, dst_dir_fd=target_dir_fd)
         except FileExistsError:
             continue
-        os.unlink(path)
-        return backup
+        os.unlink(stage_entry, dir_fd=stage_fd)
+        return target.with_name(backup_name)
     raise FileExistsError(f"no free backup name for {target}")
 
 
 def _check_publishable(snap):
-    if snap.stat is not None and snap.stat.st_nlink != 1:
-        _fail(snap.target, f"has {snap.stat.st_nlink} hard links, which replacing it would break")
+    if snap.stat is not None:
+        if snap.stat.st_nlink == 0:
+            raise ConfigChanged(str(snap.target))
+        if snap.stat.st_nlink > 1:
+            _fail(snap.target, f"has {snap.stat.st_nlink} hard links, which replacing it would break")
 
 
 def _probe(snap):
@@ -356,111 +512,241 @@ def _probe(snap):
     _check_publishable(snap)
     if snap.stat is None:
         return
-    staged, entry = _stage(snap, b"")
-    entry.close()
-    temps = [staged]
+    stage_fd, stage_name = _open_private_stage_dir(snap.dir_fd, snap.target, keep_default_acl=False)
+    fd_a = fd_b = None
+    created = []
     try:
-        other_fd, other = _create_temp(snap.target.parent, snap.target.name, 0o600)
-        os.close(other_fd)
-        temps.append(other)
-        _exchange(staged, other)
+        fd_a = os.open("a", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=stage_fd)
+        created.append("a")
+        _copy_access(fd_a, snap)
+        fd_b = os.open("b", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=stage_fd)
+        created.append("b")
+        _exchange(stage_fd, "a", stage_fd, "b")
     except OSError as exc:
         if exc.errno in _NO_EXCHANGE:
             _fail(snap.target, "its filesystem cannot swap files atomically (renameat2 RENAME_EXCHANGE)")
         raise
     finally:
-        for leftover in temps:
-            os.unlink(leftover)
+        for fd in (fd_a, fd_b):
+            if fd is not None:
+                os.close(fd)
+        for name in created:
+            try:
+                os.unlink(name, dir_fd=stage_fd)
+            except OSError:
+                pass
+        os.close(stage_fd)
+        try:
+            os.rmdir(stage_name, dir_fd=snap.dir_fd)
+        except OSError:
+            pass
 
 
-def _swap_into_place(tmp, target, put, expected):
-    """Make the newest version live, starting by swapping `put` (at `tmp`) into `target`.
+def _recover_live(stage_fd, target_dir_fd, target_name, staged):
+    """Restore the displaced prior live revision (at `stage_fd/_STAGE_NAME`) back
+    to `target_name`, without ever overwriting a still-newer concurrent save.
 
-    `expected` is what should come out. After each swap the entry now at `tmp`
-    is judged: if it is `expected`, unchanged, the swap stands. If not, it was
-    saved after `expected` was taken, so it is the newest: it is swapped back in
-    and the entry that had just gone live becomes the one expected out.
-    Returns True if `put` itself stayed live; False if a newer save did. Either
-    way, `tmp` is left holding exactly the last `expected`.
+    After the first swap, `target_name` holds a user revision rather than our
+    uncommitted `staged` file. If a still-newer save landed before the recovery
+    swap, it comes out to `_STAGE_NAME` and is swapped straight back in,
+    repeating until the newest save is live.
     """
-    first = put
-    held = []  # entries this function fingerprinted (and so holds open)
+    held = []
     try:
+        put = _Entry.taken_out(stage_fd, _STAGE_NAME, label=str(target_name))
+        if put is not None:
+            held.append(put)
+        expected = staged
         for _ in range(_MAX_SWAPS):
             try:
-                _exchange(tmp, target)
+                _exchange(stage_fd, _STAGE_NAME, target_dir_fd, target_name)
             except FileNotFoundError:
-                # Nothing at the target any more, so nothing moved.
-                raise ConfigChanged(str(target))
-            except OSError as exc:
-                if exc.errno in _NO_EXCHANGE and put is first:
-                    _fail(target, "its filesystem cannot swap files atomically (renameat2 RENAME_EXCHANGE)")
-                raise
-            if expected.matches(os.lstat(tmp)):
-                return put is first
-            newer = _Entry.taken_out(tmp)
-            held.append(newer)
+                return
+            try:
+                out_st = os.lstat(_STAGE_NAME, dir_fd=stage_fd)
+            except FileNotFoundError:
+                return
+            try:
+                matched = expected is not None and expected.matches(out_st, strict=False)
+            except OSError:
+                if expected is staged and (out_st.st_dev, out_st.st_ino) == (staged.stat.st_dev, staged.stat.st_ino):
+                    return
+                matched = False
+            if matched:
+                return
+            newer = _Entry.taken_out(stage_fd, _STAGE_NAME, label=str(target_name))
+            if newer is not None:
+                held.append(newer)
             put, expected = newer, put
-        # Saves kept landing faster than they could be put back. The newest one
-        # seen is live; the caller keeps what is at `tmp` as a backup.
-        return False
     finally:
+        try:
+            _fsync_dir_fd(target_dir_fd)
+        except OSError:
+            pass
         for entry in held:
             entry.close()
 
 
+def _apply_checked_access(staged, snap, post_swap_ctime):
+    """Apply the verified snapshot's access metadata to the live staged inode,
+    unless another process already replaced or modified it after the swap."""
+    cur_st = os.fstat(staged.fd)
+    if cur_st.st_nlink == 0:
+        return
+    cur_acl = _read_acl(staged.fd, snap.target, strict=False)
+    if (
+        cur_st.st_ctime_ns != post_swap_ctime
+        or (cur_st.st_size, cur_st.st_mtime_ns, cur_st.st_uid, cur_st.st_gid, cur_st.st_mode)
+        != (staged.stat.st_size, staged.stat.st_mtime_ns, staged.stat.st_uid, staged.stat.st_gid, staged.stat.st_mode)
+        or cur_acl is _UNREADABLE
+        or cur_acl != staged.acl
+    ):
+        return
+    try:
+        _copy_access(staged.fd, snap)
+    except BaseException:
+        staged.refresh_access()
+        raise
+
+
 def _publish(snap, data):
     _check_publishable(snap)
-    target = snap.target
-    tmp, staged = _stage(snap, data)
-    try:
-        if snap.stat is None:
-            try:
-                os.link(tmp, target)  # never replaces a file that appeared meanwhile
-            except FileExistsError:
-                raise ConfigChanged(str(target))
-        elif not _swap_into_place(tmp, target, staged, snap.entry):
-            raise ConfigChanged(str(target))
-        _fsync_dir(target.parent)
-    finally:
-        # Whatever ended up at `tmp`: our own staged file is removed; anything
-        # else (the original, or a superseded save) is kept as a backup.
+    target, target_dir_fd, target_name = snap.target, snap.dir_fd, snap.name
+    stage_fd, stage_name, staged = _stage(snap, data)
+    committed = False
+    swapped = False
+    recovered = False
+    cleaned = False
+
+    def _cleanup_stage():
+        nonlocal cleaned
+        if cleaned:
+            return
+        cleaned = True
         try:
-            st = os.lstat(tmp)
-        except FileNotFoundError:
-            st = None
-        if st is not None:
-            if staged.matches(st):
-                os.unlink(tmp)
-            else:
-                _keep_as_backup(tmp, target)
-            _fsync_dir(target.parent)
-        staged.close()
+            try:
+                st = os.lstat(_STAGE_NAME, dir_fd=stage_fd)
+            except FileNotFoundError:
+                st = None
+            if st is not None:
+                if committed:
+                    if snap.stat is None:
+                        os.unlink(_STAGE_NAME, dir_fd=stage_fd)
+                    else:
+                        _keep_as_backup(stage_fd, _STAGE_NAME, target_dir_fd, target)
+                        _fsync_dir_fd(target_dir_fd)
+                else:
+                    is_ours = False
+                    try:
+                        is_ours = staged.matches(st, strict=False)
+                    except OSError:
+                        is_ours = False
+                    if is_ours:
+                        os.unlink(_STAGE_NAME, dir_fd=stage_fd)
+                    else:
+                        _keep_as_backup(stage_fd, _STAGE_NAME, target_dir_fd, target)
+                        _fsync_dir_fd(target_dir_fd)
+        finally:
+            staged.close()
+            os.close(stage_fd)
+            try:
+                os.rmdir(stage_name, dir_fd=target_dir_fd)
+                _fsync_dir_fd(target_dir_fd)
+            except OSError:
+                pass
 
-
-def check_config(path, transform):
-    """Build and validate the change to `path`, and prove it can be published, without writing it."""
-    snap = _Snapshot(_resolve(path))
     try:
-        raw = snap.text()
-        new_text = transform(raw)
-        if new_text is not None and new_text != raw:
-            _probe(snap)
+        with _defer_term_signals():
+            try:
+                if _term_signal_pending():
+                    raise _Interrupted()
+                if snap.stat is None:
+                    try:
+                        os.link(_STAGE_NAME, target_name, src_dir_fd=stage_fd, dst_dir_fd=target_dir_fd)
+                    except FileExistsError:
+                        raise ConfigChanged(str(target))
+                    _fsync_dir_fd(target_dir_fd)
+                    committed = True
+                else:
+                    try:
+                        pre_st = os.lstat(target_name, dir_fd=target_dir_fd)
+                    except FileNotFoundError:
+                        raise ConfigChanged(str(target))
+                    if not snap.entry.matches(pre_st, strict=True):
+                        raise ConfigChanged(str(target))
+                    if _term_signal_pending():
+                        raise _Interrupted()
+
+                    try:
+                        _exchange(stage_fd, _STAGE_NAME, target_dir_fd, target_name)
+                    except FileNotFoundError:
+                        raise ConfigChanged(str(target))
+                    except OSError as exc:
+                        if exc.errno in _NO_EXCHANGE:
+                            _fail(target, "its filesystem cannot swap files atomically (renameat2 RENAME_EXCHANGE)")
+                        raise
+                    swapped = True
+                    post_swap_ctime = os.fstat(staged.fd).st_ctime_ns
+
+                    displaced_st = os.lstat(_STAGE_NAME, dir_fd=stage_fd)
+                    if not snap.entry.matches(displaced_st, strict=True):
+                        _recover_live(stage_fd, target_dir_fd, target_name, staged)
+                        recovered = True
+                        raise ConfigChanged(str(target))
+
+                    if _term_signal_pending():
+                        _recover_live(stage_fd, target_dir_fd, target_name, staged)
+                        recovered = True
+                        raise _Interrupted()
+
+                    _apply_checked_access(staged, snap, post_swap_ctime)
+                    _fsync_dir_fd(target_dir_fd)
+                    committed = True
+            except BaseException:
+                if swapped and not committed and not recovered:
+                    try:
+                        _recover_live(stage_fd, target_dir_fd, target_name, staged)
+                    except BaseException:
+                        pass
+                raise
+            finally:
+                _cleanup_stage()
     finally:
-        snap.close()
+        _cleanup_stage()
 
 
-def update_config(path, transform, attempts=5):
-    """Rebuild the change from the current file and publish it, retrying if it is saved meanwhile."""
+def check_config(path, transform, attempts=5):
+    """Build and validate the change to `path`, and prove it can be published, without writing it."""
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
     for _ in range(attempts):
         snap = _Snapshot(_resolve(path))
         try:
             raw = snap.text()
             new_text = transform(raw)
+            if new_text is not None and new_text != raw:
+                _probe(snap)
+            return
+        except ConfigChanged:
+            continue
+        finally:
+            snap.close()
+    _fail(path, "kept changing while it was being checked")
+
+
+def update_config(path, transform, attempts=5):
+    """Rebuild the change from the current file and publish it, retrying if it is saved meanwhile."""
+    path = Path(path)
+    for _ in range(attempts):
+        resolved = _resolve(path)
+        snap = _Snapshot(resolved)
+        try:
+            raw = snap.text()
+            new_text = transform(raw)
             if new_text is None or new_text == raw:
                 return False
+            if snap.dir_fd is None:
+                resolved.parent.mkdir(parents=True, exist_ok=True)
+                raise ConfigChanged(str(resolved))
             _publish(snap, new_text.encode("utf-8"))
             return True
         except ConfigChanged:
@@ -562,11 +848,14 @@ def remove_from_shell(raw):
     if not isinstance(data, dict):
         raise SystemExit(f"Refusing to modify {shell_path}: root must be a JSON object")
 
-    bar = data.get("bar", {})
+    bar = data.get("bar")
+    if bar is not None and not isinstance(bar, dict):
+        raise SystemExit(f"Refusing to modify {shell_path}: 'bar' must be a JSON object")
     layout = bar.get("layout", {}) if isinstance(bar, dict) else {}
     if not isinstance(layout, dict):
         raise SystemExit(f"Refusing to modify {shell_path}: 'bar.layout' must be a JSON object")
 
+    changed = False
     for sec in ("left", "centerBegin", "center", "centerEnd", "right", "tray"):
         entries = layout.get(sec)
         if not isinstance(entries, list):
@@ -574,14 +863,19 @@ def remove_from_shell(raw):
         new_entries = []
         for item in entries:
             if entry_id(item) == "hex.panel":
+                changed = True
                 if restore:
                     new_entries.append({"id": "superwhisper.panel"})
                 continue
             if entry_id(item) == "omarchy.tray" and isinstance(item, dict) and isinstance(item.get("hidden"), list):
-                item["hidden"] = [x for x in item["hidden"] if x != "hex"]
+                if "hex" in item["hidden"]:
+                    changed = True
+                    item["hidden"] = [x for x in item["hidden"] if x != "hex"]
             new_entries.append(item)
         layout[sec] = new_entries
 
+    if not changed:
+        return None
     rendered = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
     if not isinstance(json.loads(rendered), dict):
         raise SystemExit("Staged shell.json failed validation")
@@ -672,31 +966,25 @@ if [[ -n $hex_bin ]]; then
   fi
 fi
 
-current_backend=""
-if [[ -s $DICTATION_DEFAULT ]]; then
-  read -r current_backend < "$DICTATION_DEFAULT" || true
-fi
-
 if (( RESTORE_SUPERWHISPER )); then
   echo "==> Switching Omarchy's dictation backend to Superwhisper"
   if ! omarchy-install-dictation-superwhisper --background; then
     echo "Could not switch dictation to Superwhisper; Hex integration left installed." >&2
     exit 1
   fi
-elif [[ $current_backend == "hex" ]]; then
-  echo "==> Clearing Hex as Omarchy's default dictation backend"
+elif [[ -e $DICTATION_DEFAULT ]]; then
   mkdir -p "${DICTATION_DEFAULT%/*}"
   exec 9> "$DICTATION_DEFAULT.lock"
   if ! flock -w 5 9; then
     echo "Dictation is busy; try again." >&2
     exit 1
   fi
-  # Re-check under the lock in case another backend was selected meanwhile.
   locked_backend=""
   if [[ -s $DICTATION_DEFAULT ]]; then
     read -r locked_backend < "$DICTATION_DEFAULT" || true
   fi
   if [[ $locked_backend == "hex" ]]; then
+    echo "==> Clearing Hex as Omarchy's default dictation backend"
     rm -f -- "$DICTATION_DEFAULT"
   fi
   exec 9>&-

@@ -178,7 +178,7 @@ def load_safe_publish() -> dict:
 
 
 def leftovers(directory: Path) -> list[Path]:
-    return sorted(directory.glob(".*.tmp"))
+    return sorted(list(directory.glob(".*.tmp")) + list(directory.glob(".*.stage.*")))
 
 
 def acl_text(p: Path) -> str:
@@ -503,13 +503,15 @@ def main() -> int:
     sp = load_safe_publish()
     has_acl_tools = bool(shutil.which("setfacl") and shutil.which("getfacl"))
 
-    # 15. A staged file has the live file's final owner, group, mode and ACL
-    #     before any byte is written to it, including when the directory's
-    #     default ACL would otherwise be inherited; nothing broader is ever visible.
+    # 15. Staging stays strictly private (0600, no ACL, inside a 0700 private
+    #     staging directory with no access ACL) throughout writing AND the
+    #     atomic exchange — even under a widening directory default ACL. The
+    #     target's checked owner, group, mode and ACL are applied only after
+    #     post-swap verification confirms the displaced live file was unchanged.
     if has_acl_tools:
         groups = [g for g in os.getgroups() if g != os.getgid()]
         for live_acl in (True, False):
-            with tempfile.TemporaryDirectory(prefix="hex-safe-publish-order-") as raw_tmp:
+            with tempfile.TemporaryDirectory(prefix="hex-safe-publish-private-") as raw_tmp:
                 tmp = Path(raw_tmp)
                 live = tmp / "shell.json"
                 live.write_text('{"a": 1}\n', encoding="utf-8")
@@ -522,21 +524,48 @@ def main() -> int:
                 subprocess.run(["setfacl", "-d", "-m", "u:root:rwx,g::rwx,o::rwx", str(tmp)], check=True)
                 want = (live.stat().st_gid, stat.S_IMODE(live.stat().st_mode), acl_text(live))
 
-                seen = []
+                write_states = []
+                exchange_states = []
                 real_write_all = sp["_write_all"]
+                real_exchange = sp["_exchange"]
 
-                def checked_write_all(fd, data, _real=real_write_all, _seen=seen):
+                def _has_acl(fd_or_path) -> bool:
+                    try:
+                        os.getxattr(fd_or_path, "system.posix_acl_access")
+                        return True
+                    except OSError as exc:
+                        if exc.errno in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
+                            return False
+                        raise
+
+                def checked_write_all(fd, data, _real=real_write_all, _seen=write_states, _tmp=tmp):
                     st = os.fstat(fd)
-                    staged_acl = acl_text(Path(f"/proc/{os.getpid()}/fd/{fd}"))
-                    _seen.append((st.st_gid, stat.S_IMODE(st.st_mode), staged_acl))
+                    stage_dirs = list(_tmp.glob(".shell.json.stage.*"))
+                    assert len(stage_dirs) == 1, f"expected private staging dir: {stage_dirs}"
+                    dst = stage_dirs[0].stat()
+                    _seen.append((stat.S_IMODE(st.st_mode), _has_acl(fd), stat.S_IMODE(dst.st_mode), _has_acl(stage_dirs[0])))
                     _real(fd, data)
 
+                def checked_exchange(dir_fd_a, name_a, dir_fd_b, name_b, _real=real_exchange, _seen=exchange_states):
+                    st_a = os.lstat(name_a, dir_fd=dir_fd_a)
+                    st_dir = os.fstat(dir_fd_a)
+                    fd_check = os.open(name_a, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd_a)
+                    try:
+                        has_file_acl = _has_acl(fd_check)
+                    finally:
+                        os.close(fd_check)
+                    _seen.append((stat.S_IMODE(st_a.st_mode), has_file_acl, stat.S_IMODE(st_dir.st_mode), _has_acl(dir_fd_a)))
+                    _real(dir_fd_a, name_a, dir_fd_b, name_b)
+
                 sp["_write_all"] = checked_write_all
+                sp["_exchange"] = checked_exchange
                 try:
                     assert sp["update_config"](live, add_key("b")) is True
                 finally:
                     sp["_write_all"] = real_write_all
-                assert seen and all(state == want for state in seen), f"staged before access was final: {seen} != {want}"
+                    sp["_exchange"] = real_exchange
+                assert write_states and all(s == (0o600, False, 0o700, False) for s in write_states), write_states
+                assert exchange_states and all(s == (0o600, False, 0o700, False) for s in exchange_states), exchange_states
                 assert json.loads(live.read_text(encoding="utf-8")) == {"a": 1, "b": True}
                 assert (live.stat().st_gid, stat.S_IMODE(live.stat().st_mode), acl_text(live)) == want
                 assert not leftovers(tmp)
@@ -600,11 +629,11 @@ def main() -> int:
                         fh.write(text)
                         fh.truncate()
 
-            def racing_exchange(a, b, _real=real_exchange, _calls=calls, _style=style):
-                _calls.append((a, b))
+            def racing_exchange(da, na, db, nb, _real=real_exchange, _calls=calls, _style=style):
+                _calls.append((da, na, db, nb))
                 if len(_calls) == 1:
                     save('{"a": 1, "user": 1}\n', "in-place" if _style == "in-place" else "rename")
-                _real(a, b)
+                _real(da, na, db, nb)
                 if len(_calls) == 1 and _style == "double":
                     save('{"a": 1, "user": 2}\n', "rename")
 
@@ -692,44 +721,75 @@ def main() -> int:
             assert not leftovers(cfg / "omarchy")
     checks += 1
 
-
-    # 20. Access tightened on the live file while the replacement is being
-    #     staged is never undone by the publish: the change is rebuilt with the
-    #     new owner/group/mode/ACL.
+    # 20. Access tightened on the live file — either during staging OR right
+    #     before the atomic exchange — is never undone, and staged bytes are
+    #     never readable under the earlier broader mode or ACL.
     restrictions = ["mode"] + (["acl"] if has_acl_tools else [])
-    for restriction in restrictions:
-        with tempfile.TemporaryDirectory(prefix=f"hex-safe-publish-restrict-{restriction}-") as raw_tmp:
-            tmp = Path(raw_tmp)
-            live = tmp / "shell.json"
-            live.write_text('{"a": 1}\n', encoding="utf-8")
-            live.chmod(0o644)
-            if restriction == "acl":
-                subprocess.run(["setfacl", "-m", "u:root:r", str(live)], check=True)
-            real_write_all = sp["_write_all"]
-            fired = []
+    for timing in ("staging", "pre-exchange"):
+        for restriction in restrictions:
+            with tempfile.TemporaryDirectory(prefix=f"hex-safe-publish-restrict-{timing}-{restriction}-") as raw_tmp:
+                tmp = Path(raw_tmp)
+                live = tmp / "shell.json"
+                live.write_text('{"a": 1}\n', encoding="utf-8")
+                live.chmod(0o644)
+                if restriction == "acl":
+                    subprocess.run(["setfacl", "-m", "u:root:r", str(live)], check=True)
+                real_write_all = sp["_write_all"]
+                real_exchange = sp["_exchange"]
+                fired = []
+                exposed = []
 
-            def restricting_write_all(fd, data, _real=real_write_all, _fired=fired, _r=restriction, _live=live):
-                if not _fired:
-                    _fired.append(True)
+                def tighten(_r=restriction, _live=live):
                     if _r == "mode":
                         _live.chmod(0o600)
                     else:
                         subprocess.run(["setfacl", "-x", "u:root", str(_live)], check=True)
-                _real(fd, data)
 
-            sp["_write_all"] = restricting_write_all
-            try:
-                assert sp["update_config"](live, add_key("b")) is True
-            finally:
-                sp["_write_all"] = real_write_all
-            assert fired
-            assert json.loads(live.read_text(encoding="utf-8")) == {"a": 1, "b": True}
-            if restriction == "mode":
-                assert stat.S_IMODE(live.stat().st_mode) == 0o600, oct(live.stat().st_mode)
-            else:
-                assert "user:root" not in acl_text(live), acl_text(live)
-                assert stat.S_IMODE(live.stat().st_mode) == 0o644
-            assert not leftovers(tmp), leftovers(tmp)
+                def check_not_exposed(fd_check, _exposed=exposed):
+                    st = os.fstat(fd_check)
+                    if stat.S_IMODE(st.st_mode) & 0o077:
+                        _exposed.append(f"mode={oct(stat.S_IMODE(st.st_mode))}")
+                    try:
+                        os.getxattr(fd_check, "system.posix_acl_access")
+                        _exposed.append("has_acl")
+                    except OSError as exc:
+                        if exc.errno not in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
+                            raise
+
+                def restricting_write_all(fd, data, _real=real_write_all, _fired=fired, _timing=timing):
+                    if _timing == "staging" and not _fired:
+                        _fired.append(True)
+                        tighten()
+                    check_not_exposed(fd)
+                    _real(fd, data)
+
+                def restricting_exchange(da, na, db, nb, _real=real_exchange, _fired=fired, _timing=timing):
+                    if _timing == "pre-exchange" and not _fired:
+                        _fired.append(True)
+                        tighten()
+                        fd_check = os.open(na, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=da)
+                        try:
+                            check_not_exposed(fd_check)
+                        finally:
+                            os.close(fd_check)
+                    _real(da, na, db, nb)
+
+                sp["_write_all"] = restricting_write_all
+                sp["_exchange"] = restricting_exchange
+                try:
+                    assert sp["update_config"](live, add_key("b")) is True
+                finally:
+                    sp["_write_all"] = real_write_all
+                    sp["_exchange"] = real_exchange
+                assert fired
+                assert not exposed, f"staged bytes exposed under old access ({timing}/{restriction}): {exposed}"
+                assert json.loads(live.read_text(encoding="utf-8")) == {"a": 1, "b": True}
+                if restriction == "mode":
+                    assert stat.S_IMODE(live.stat().st_mode) == 0o600, oct(live.stat().st_mode)
+                else:
+                    assert "user:root" not in acl_text(live), acl_text(live)
+                    assert stat.S_IMODE(live.stat().st_mode) == 0o644
+                assert not leftovers(tmp), leftovers(tmp)
     checks += 1
 
     # 21. A save that lands while an interrupted publish is being rolled back is
@@ -743,13 +803,13 @@ def main() -> int:
         real_exchange = sp["_exchange"]
         calls = []
 
-        def rollback_racing_exchange(a, b, _real=real_exchange, _calls=calls, _tmp=tmp, _live=live):
-            _calls.append((a, b))
+        def rollback_racing_exchange(da, na, db, nb, _real=real_exchange, _calls=calls, _tmp=tmp, _live=live):
+            _calls.append((da, na, db, nb))
             if len(_calls) in (1, 2):
                 side = _tmp / "editor-save"
                 side.write_text(json.dumps({"a": 1, "user": len(_calls)}) + "\n", encoding="utf-8")
                 os.replace(side, _live)  # save 1 before the publish swap, save 2 before the rollback swap
-            _real(a, b)
+            _real(da, na, db, nb)
 
         sp["_exchange"] = rollback_racing_exchange
         try:
@@ -761,6 +821,183 @@ def main() -> int:
         kept = [json.loads(b.read_text(encoding="utf-8")) for b in tmp.glob("shell.json.bak.*")]
         assert {"a": 1, "user": 1} in kept, kept
         assert not leftovers(tmp), leftovers(tmp)
+    checks += 1
+
+    # 22. If post-swap verification raises an error (e.g. EIO reading displaced
+    #     file or ACL), the prior live revision is recovered back to the live
+    #     path (NOT demoted to a backup while leaving the uncommitted revision live).
+    for fail_kind in ("read_all", "read_acl"):
+        with tempfile.TemporaryDirectory(prefix=f"hex-safe-publish-verify-err-{fail_kind}-") as raw_tmp:
+            tmp = Path(raw_tmp)
+            live = tmp / "shell.json"
+            live.write_text('{"a": 1}\n', encoding="utf-8")
+            live.chmod(0o640)
+            orig_ino = live.stat().st_ino
+            real_exchange = sp["_exchange"]
+            real_read_all = sp["_read_all"]
+            real_read_acl = sp["_read_acl"]
+            exchanged = []
+            tripped = []
+
+            def tracking_exchange(da, na, db, nb, _real=real_exchange, _ex=exchanged):
+                _ex.append(True)
+                _real(da, na, db, nb)
+
+            def failing_read_all(fd, _real=real_read_all, _ex=exchanged, _tr=tripped):
+                if len(_ex) == 1 and not _tr:
+                    _tr.append(True)
+                    raise OSError(errno.EIO, os.strerror(errno.EIO))
+                return _real(fd)
+
+            def failing_read_acl(fd, label, strict=True, _real=real_read_acl, _ex=exchanged, _tr=tripped):
+                if len(_ex) == 1 and strict and not _tr:
+                    _tr.append(True)
+                    raise OSError(errno.EIO, os.strerror(errno.EIO))
+                return _real(fd, label, strict)
+
+            sp["_exchange"] = tracking_exchange
+            if fail_kind == "read_all":
+                sp["_read_all"] = failing_read_all
+            else:
+                sp["_read_acl"] = failing_read_acl
+            try:
+                try:
+                    sp["update_config"](live, add_key("b"))
+                except (OSError, SystemExit):
+                    pass
+                else:
+                    raise AssertionError(f"update_config must fail when post-swap {fail_kind} raises")
+            finally:
+                sp["_exchange"] = real_exchange
+                sp["_read_all"] = real_read_all
+                sp["_read_acl"] = real_read_acl
+            assert tripped
+            assert live.read_text(encoding="utf-8") == '{"a": 1}\n', "uncommitted revision left live after verify error"
+            assert live.stat().st_ino == orig_ino, "prior live revision inode was not recovered"
+            assert stat.S_IMODE(live.stat().st_mode) == 0o640
+            assert not list(tmp.glob("*.bak.*")), "prior live revision was demoted to backup instead of recovered"
+            assert not leftovers(tmp), leftovers(tmp)
+    checks += 1
+
+    # 23. If a termination signal (SIGINT or SIGTERM) arrives right after the
+    #     exchange before verification completes, the signal is deferred until
+    #     the prior live revision is swapped back into place and staging is cleaned up.
+    with tempfile.TemporaryDirectory(prefix="hex-safe-publish-signal-") as raw_tmp:
+        tmp = Path(raw_tmp)
+        live = tmp / "shell.json"
+        live.write_text('{"a": 1}\n', encoding="utf-8")
+        live.chmod(0o640)
+        orig_ino = live.stat().st_ino
+        real_exchange = sp["_exchange"]
+        signaled = []
+
+        def interrupting_exchange(da, na, db, nb, _real=real_exchange, _sig=signaled):
+            _real(da, na, db, nb)
+            if not _sig:
+                _sig.append(True)
+                os.kill(os.getpid(), __import__("signal").SIGINT)
+
+        sp["_exchange"] = interrupting_exchange
+        try:
+            try:
+                sp["update_config"](live, add_key("b"))
+            except KeyboardInterrupt:
+                pass
+            else:
+                raise AssertionError("SIGINT during swap must interrupt update_config")
+        finally:
+            sp["_exchange"] = real_exchange
+        assert signaled
+        assert live.read_text(encoding="utf-8") == '{"a": 1}\n', "uncommitted revision left live after SIGINT"
+        assert live.stat().st_ino == orig_ino, "prior live revision not recovered after SIGINT"
+        assert not list(tmp.glob("*.bak.*")), "prior live revision demoted to backup after SIGINT"
+        assert not leftovers(tmp), leftovers(tmp)
+
+        # Also verify SIGTERM in a real subprocess.
+        driver = tmp / "sigterm_driver.py"
+        driver.write_text(
+            "import json, os, signal, sys\n"
+            "from pathlib import Path\n"
+            f"src = Path({str(UNINSTALL_SH)!r}).read_text(encoding='utf-8')\n"
+            "s = src.index('# >>> safe-publish')\n"
+            "ns = {}\n"
+            "exec(compile(src[s:src.index('# <<< safe-publish', s)], 'sp', 'exec'), ns)\n"
+            "real_ex = ns['_exchange']\n"
+            "fired = []\n"
+            "def hook(da, na, db, nb):\n"
+            "    real_ex(da, na, db, nb)\n"
+            "    if not fired:\n"
+            "        fired.append(True)\n"
+            "        os.kill(os.getpid(), signal.SIGTERM)\n"
+            "ns['_exchange'] = hook\n"
+            "def tf(raw):\n"
+            "    d = json.loads(raw); d['b'] = True; return json.dumps(d) + '\\n'\n"
+            f"ns['update_config'](Path({str(live)!r}), tf)\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.run(["python3", str(driver)], capture_output=True, text=True, check=False)
+        assert proc.returncode == -15, f"expected SIGTERM (-15), got {proc.returncode}: {proc.stderr}"
+        assert live.read_text(encoding="utf-8") == '{"a": 1}\n', "uncommitted revision left live after SIGTERM"
+        assert live.stat().st_ino == orig_ino, "prior live revision not recovered after SIGTERM"
+        assert not list(tmp.glob("*.bak.*")), "prior live revision demoted to backup after SIGTERM"
+        assert not leftovers(tmp), leftovers(tmp)
+    checks += 1
+
+    # 24. If applying checked access fails AFTER the swap and verification pass,
+    #     the staged fd is reset private and the prior live revision is recovered.
+    with tempfile.TemporaryDirectory(prefix="hex-safe-publish-access-fail-") as raw_tmp:
+        tmp = Path(raw_tmp)
+        live = tmp / "shell.json"
+        live.write_text('{"a": 1}\n', encoding="utf-8")
+        live.chmod(0o640)
+        if has_acl_tools:
+            subprocess.run(["setfacl", "-m", "u:root:r", str(live)], check=True)
+        orig_ino = live.stat().st_ino
+        orig_acl = acl_text(live) if has_acl_tools else ""
+        real_copy = sp["_copy_access"]
+
+        def failing_copy(fd, snap):
+            sp["_reset_private"](fd)
+            sp["_fail"](snap.target, "simulated post-swap access failure")
+
+        sp["_copy_access"] = failing_copy
+        try:
+            try:
+                sp["update_config"](live, add_key("b"))
+            except SystemExit as exc:
+                assert "left untouched" in str(exc), exc
+            else:
+                raise AssertionError("update_config must fail when post-swap _copy_access fails")
+        finally:
+            sp["_copy_access"] = real_copy
+        assert live.read_text(encoding="utf-8") == '{"a": 1}\n'
+        assert live.stat().st_ino == orig_ino
+        assert stat.S_IMODE(live.stat().st_mode) == 0o640
+        if has_acl_tools:
+            assert acl_text(live) == orig_acl
+        assert not list(tmp.glob("*.bak.*"))
+        assert not leftovers(tmp)
+    checks += 1
+
+    # 25. Uninstall does not rewrite an already-clean shell.json and refuses non-object 'bar'.
+    with tempfile.TemporaryDirectory(prefix="hex-uninstall-clean-shell-") as raw_tmp:
+        tmp = Path(raw_tmp)
+        env = isolated_env(tmp)
+        cfg = Path(env["XDG_CONFIG_HOME"])
+        (cfg / "omarchy").mkdir(parents=True, exist_ok=True)
+        shell_json = cfg / "omarchy" / "shell.json"
+        custom_raw = '{\n    "version": 1,\n    "bar": {\n        "layout": {\n            "right": [{"id": "omarchy.audio"}]\n        }\n    }\n}\n'
+        shell_json.write_text(custom_raw, encoding="utf-8")
+        orig_ino = shell_json.stat().st_ino
+        proc = subprocess.run([str(UNINSTALL_SH)], env=env, capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"uninstall.sh failed:\n{proc.stdout}\n{proc.stderr}"
+        assert shell_json.read_text(encoding="utf-8") == custom_raw
+        assert shell_json.stat().st_ino == orig_ino
+        assert not list(shell_json.parent.glob("*.bak.*"))
+
+        shell_json.write_text('{"bar": "not-an-object"}\n', encoding="utf-8")
+        proc = subprocess.run([str(UNINSTALL_SH)], env=env, capture_output=True, text=True, check=False)
+        assert proc.returncode != 0, "uninstall.sh must refuse non-object bar in shell.json"
     checks += 1
 
     # 14. The safe-publish helper is identical in every script that writes configs.
