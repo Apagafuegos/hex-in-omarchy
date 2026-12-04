@@ -65,7 +65,6 @@ if [[ -f $SHELL_JSON ]]; then
   python3 - "$SHELL_JSON" <<'PY'
 import json
 import os
-import shutil
 import stat
 import sys
 import tempfile
@@ -73,23 +72,127 @@ import time
 from pathlib import Path
 
 path = Path(sys.argv[1])
-raw = path.read_text(encoding="utf-8")
-try:
-    data = json.loads(raw)
-except Exception as exc:
-    raise SystemExit(f"Refusing to modify invalid shell config {path}: {exc}")
 
-if not isinstance(data, dict):
-    raise SystemExit(f"Refusing to modify {path}: root must be a JSON object")
+# >>> safe-publish (keep identical in scripts/install.sh, scripts/uninstall.sh, bin/omarchy-install-dictation-hex)
+ACL_XATTR = "system.posix_acl_access"
 
-bar = data.setdefault("bar", {})
-if not isinstance(bar, dict):
-    raise SystemExit(f"Refusing to modify {path}: 'bar' must be a JSON object")
-layout = bar.setdefault("layout", {})
-if not isinstance(layout, dict):
-    raise SystemExit(f"Refusing to modify {path}: 'bar.layout' must be a JSON object")
 
-sections = ("left", "centerBegin", "center", "centerEnd", "right", "tray")
+class ConfigChanged(Exception):
+    """The live file no longer matches the snapshot the replacement was built from."""
+
+
+def read_config(path):
+    """Return the file's exact text (no newline translation), or None if it does not exist."""
+    try:
+        return Path(path).read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        return None
+
+
+def _fsync_dir(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _copy_access(fd, src_path, src_stat):
+    """Give a staged file the live file's owner, group, mode and access ACL.
+
+    Staged files are created owner-only (0600). If owner, group or ACL cannot be
+    reproduced exactly, access falls back to owner-only rather than widening.
+    """
+    if src_stat is None:
+        umask = os.umask(0)
+        os.umask(umask)
+        os.fchmod(fd, 0o666 & ~umask)
+        return
+    mode = stat.S_IMODE(src_stat.st_mode)
+    try:
+        acl = os.getxattr(src_path, ACL_XATTR)
+    except OSError:
+        acl = None
+    try:
+        os.fchown(fd, src_stat.st_uid, src_stat.st_gid)
+    except OSError:
+        os.fchmod(fd, mode & 0o700)
+        return
+    os.fchmod(fd, mode)
+    if acl is not None:
+        try:
+            os.setxattr(fd, ACL_XATTR, acl)
+        except OSError:
+            os.fchmod(fd, mode & 0o700)
+
+
+def _stage(path, data, src_stat):
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        _copy_access(fd, path, src_stat)
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        os.unlink(tmp)
+        raise
+    os.close(fd)
+    return tmp
+
+
+def safe_publish(path, new_text, expected):
+    """Atomically replace `path` with `new_text`, only if it still holds `expected`.
+
+    `expected=None` means the file must not exist yet. Existing files get a
+    timestamped backup with the same owner, group, mode and ACL.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    src_stat = path.stat() if expected is not None else None
+    staged = []
+    try:
+        tmp = _stage(path, new_text.encode("utf-8"), src_stat)
+        staged.append(tmp)
+        backup = None
+        if expected is not None:
+            backup = _stage(path, expected.encode("utf-8"), src_stat)
+            staged.append(backup)
+        # Compare-and-swap: refuse to overwrite edits made since the snapshot.
+        if read_config(path) != expected:
+            raise ConfigChanged(str(path))
+        if expected is None:
+            os.link(tmp, path)  # fails if the file appeared meanwhile
+        else:
+            os.replace(backup, path.with_name(f"{path.name}.bak.{int(time.time())}"))
+            os.replace(tmp, path)
+        _fsync_dir(path.parent)
+    except FileExistsError:
+        raise ConfigChanged(str(path))
+    finally:
+        for leftover in staged:
+            try:
+                os.unlink(leftover)
+            except FileNotFoundError:
+                pass
+
+
+def update_config(path, transform, attempts=3):
+    """Re-read, transform, validate and publish `path`, retrying if it changes underneath."""
+    for _ in range(attempts):
+        raw = read_config(path)
+        new_text = transform(raw)
+        if new_text is None or new_text == raw:
+            return False
+        try:
+            safe_publish(path, new_text, raw)
+            return True
+        except ConfigChanged:
+            continue
+    raise SystemExit(f"{path} kept changing while it was being updated; it was left untouched")
+# <<< safe-publish
+
 
 def entry_id(item):
     if isinstance(item, str):
@@ -98,101 +201,99 @@ def entry_id(item):
         return str(item.get("id") or "")
     return ""
 
-has_hex = False
-replaced_superwhisper = False
-for sec in sections:
-    entries = layout.get(sec)
-    if not isinstance(entries, list):
-        continue
-    for item in entries:
-        if entry_id(item) == "hex.panel":
-            has_hex = True
 
-if not has_hex:
+def activate_hex_panel(raw):
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+    except Exception as exc:
+        raise SystemExit(f"Refusing to modify invalid shell config {path}: {exc}")
+
+    if not isinstance(data, dict):
+        raise SystemExit(f"Refusing to modify {path}: root must be a JSON object")
+
+    bar = data.setdefault("bar", {})
+    if not isinstance(bar, dict):
+        raise SystemExit(f"Refusing to modify {path}: 'bar' must be a JSON object")
+    layout = bar.setdefault("layout", {})
+    if not isinstance(layout, dict):
+        raise SystemExit(f"Refusing to modify {path}: 'bar.layout' must be a JSON object")
+
+    sections = ("left", "centerBegin", "center", "centerEnd", "right", "tray")
+
+    has_hex = False
+    replaced_superwhisper = False
+    for sec in sections:
+        entries = layout.get(sec)
+        if not isinstance(entries, list):
+            continue
+        for item in entries:
+            if entry_id(item) == "hex.panel":
+                has_hex = True
+
+    if not has_hex:
+        for sec in sections:
+            entries = layout.get(sec)
+            if not isinstance(entries, list):
+                continue
+            for i, item in enumerate(entries):
+                if entry_id(item) == "superwhisper.panel":
+                    entries[i] = {"id": "hex.panel"}
+                    replaced_superwhisper = True
+                    has_hex = True
+                    break
+            if replaced_superwhisper:
+                break
+    else:
+        # Remove superwhisper.panel if hex.panel is already present.
+        for sec in sections:
+            entries = layout.get(sec)
+            if not isinstance(entries, list):
+                continue
+            layout[sec] = [item for item in entries if entry_id(item) != "superwhisper.panel"]
+
+    if not has_hex:
+        right = layout.setdefault("right", [])
+        insert_at = len(right)
+        for i, item in enumerate(right):
+            if entry_id(item) in ("omarchy.keyboard-layout", "omarchy.agents", "omarchy.audio"):
+                insert_at = i
+                break
+        right.insert(insert_at, {"id": "hex.panel"})
+
+    # Hide Hex's duplicate StatusNotifierItem in omarchy.tray since hex.panel replaces it.
     for sec in sections:
         entries = layout.get(sec)
         if not isinstance(entries, list):
             continue
         for i, item in enumerate(entries):
-            if entry_id(item) == "superwhisper.panel":
-                entries[i] = {"id": "hex.panel"}
-                replaced_superwhisper = True
-                has_hex = True
-                break
-        if replaced_superwhisper:
-            break
-else:
-    # Remove superwhisper.panel if hex.panel is already present.
-    for sec in sections:
-        entries = layout.get(sec)
-        if not isinstance(entries, list):
-            continue
-        layout[sec] = [item for item in entries if entry_id(item) != "superwhisper.panel"]
+            if entry_id(item) == "omarchy.tray":
+                if isinstance(item, str):
+                    item = {"id": "omarchy.tray"}
+                    entries[i] = item
+                hidden = item.get("hidden")
+                if not isinstance(hidden, list):
+                    hidden = []
+                if "hex" not in hidden:
+                    hidden.append("hex")
+                item["hidden"] = hidden
 
-if not has_hex:
-    right = layout.setdefault("right", [])
-    insert_at = len(right)
-    for i, item in enumerate(right):
-        if entry_id(item) in ("omarchy.keyboard-layout", "omarchy.agents", "omarchy.audio"):
-            insert_at = i
-            break
-    right.insert(insert_at, {"id": "hex.panel"})
+    # Make sure hex.panel is not listed in disabledPlugins.
+    disabled = data.get("disabledPlugins")
+    if isinstance(disabled, list):
+        data["disabledPlugins"] = [p for p in disabled if p != "hex.panel"]
 
-# Hide Hex's duplicate StatusNotifierItem in omarchy.tray since hex.panel replaces it.
-for sec in sections:
-    entries = layout.get(sec)
-    if not isinstance(entries, list):
-        continue
-    for i, item in enumerate(entries):
-        if entry_id(item) == "omarchy.tray":
-            if isinstance(item, str):
-                item = {"id": "omarchy.tray"}
-                entries[i] = item
-            hidden = item.get("hidden")
-            if not isinstance(hidden, list):
-                hidden = []
-            if "hex" not in hidden:
-                hidden.append("hex")
-            item["hidden"] = hidden
+    rendered = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
-# Make sure hex.panel is not listed in disabledPlugins.
-disabled = data.get("disabledPlugins")
-if isinstance(disabled, list):
-    data["disabledPlugins"] = [p for p in disabled if p != "hex.panel"]
+    # Validate the staged replacement before touching the live file.
+    validated = json.loads(rendered)
+    if not isinstance(validated, dict) or not isinstance(validated.get("bar", {}).get("layout"), dict):
+        raise SystemExit("Staged shell.json failed validation")
+    return rendered
 
-rendered = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
-# Validate the staged replacement before touching the live file.
-validated = json.loads(rendered)
-if not isinstance(validated, dict) or not isinstance(validated.get("bar", {}).get("layout"), dict):
-    raise SystemExit("Staged shell.json failed validation")
-
-if rendered == raw:
-    sys.exit(0)
-
-shutil.copy2(path, path.with_name(f"{path.name}.bak.{int(time.time())}"))
-
-mode = stat.S_IMODE(path.stat().st_mode)
-tmp_path = None
-try:
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=path.parent,
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        delete=False,
-    ) as tmp:
-        tmp_path = Path(tmp.name)
-        tmp.write(rendered)
-        tmp.flush()
-        os.fsync(tmp.fileno())
-    os.chmod(tmp_path, mode)
-    os.replace(tmp_path, path)
-    tmp_path = None
-finally:
-    if tmp_path is not None and tmp_path.exists():
-        tmp_path.unlink(missing_ok=True)
+update_config(path, activate_hex_panel)
 PY
 fi
 

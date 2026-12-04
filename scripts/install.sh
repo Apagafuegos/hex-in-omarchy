@@ -80,7 +80,6 @@ mkdir -p "$(dirname "$MENU_EXT")"
 python3 - "$MENU_EXT" <<'PY'
 import json
 import os
-import shutil
 import stat
 import sys
 import tempfile
@@ -88,6 +87,126 @@ import time
 from pathlib import Path
 
 path = Path(sys.argv[1])
+
+# >>> safe-publish (keep identical in scripts/install.sh, scripts/uninstall.sh, bin/omarchy-install-dictation-hex)
+ACL_XATTR = "system.posix_acl_access"
+
+
+class ConfigChanged(Exception):
+    """The live file no longer matches the snapshot the replacement was built from."""
+
+
+def read_config(path):
+    """Return the file's exact text (no newline translation), or None if it does not exist."""
+    try:
+        return Path(path).read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        return None
+
+
+def _fsync_dir(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _copy_access(fd, src_path, src_stat):
+    """Give a staged file the live file's owner, group, mode and access ACL.
+
+    Staged files are created owner-only (0600). If owner, group or ACL cannot be
+    reproduced exactly, access falls back to owner-only rather than widening.
+    """
+    if src_stat is None:
+        umask = os.umask(0)
+        os.umask(umask)
+        os.fchmod(fd, 0o666 & ~umask)
+        return
+    mode = stat.S_IMODE(src_stat.st_mode)
+    try:
+        acl = os.getxattr(src_path, ACL_XATTR)
+    except OSError:
+        acl = None
+    try:
+        os.fchown(fd, src_stat.st_uid, src_stat.st_gid)
+    except OSError:
+        os.fchmod(fd, mode & 0o700)
+        return
+    os.fchmod(fd, mode)
+    if acl is not None:
+        try:
+            os.setxattr(fd, ACL_XATTR, acl)
+        except OSError:
+            os.fchmod(fd, mode & 0o700)
+
+
+def _stage(path, data, src_stat):
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        _copy_access(fd, path, src_stat)
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        os.unlink(tmp)
+        raise
+    os.close(fd)
+    return tmp
+
+
+def safe_publish(path, new_text, expected):
+    """Atomically replace `path` with `new_text`, only if it still holds `expected`.
+
+    `expected=None` means the file must not exist yet. Existing files get a
+    timestamped backup with the same owner, group, mode and ACL.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    src_stat = path.stat() if expected is not None else None
+    staged = []
+    try:
+        tmp = _stage(path, new_text.encode("utf-8"), src_stat)
+        staged.append(tmp)
+        backup = None
+        if expected is not None:
+            backup = _stage(path, expected.encode("utf-8"), src_stat)
+            staged.append(backup)
+        # Compare-and-swap: refuse to overwrite edits made since the snapshot.
+        if read_config(path) != expected:
+            raise ConfigChanged(str(path))
+        if expected is None:
+            os.link(tmp, path)  # fails if the file appeared meanwhile
+        else:
+            os.replace(backup, path.with_name(f"{path.name}.bak.{int(time.time())}"))
+            os.replace(tmp, path)
+        _fsync_dir(path.parent)
+    except FileExistsError:
+        raise ConfigChanged(str(path))
+    finally:
+        for leftover in staged:
+            try:
+                os.unlink(leftover)
+            except FileNotFoundError:
+                pass
+
+
+def update_config(path, transform, attempts=3):
+    """Re-read, transform, validate and publish `path`, retrying if it changes underneath."""
+    for _ in range(attempts):
+        raw = read_config(path)
+        new_text = transform(raw)
+        if new_text is None or new_text == raw:
+            return False
+        try:
+            safe_publish(path, new_text, raw)
+            return True
+        except ConfigChanged:
+            continue
+    raise SystemExit(f"{path} kept changing while it was being updated; it was left untouched")
+# <<< safe-publish
 
 
 def strip_jsonc(src: str) -> str:
@@ -211,43 +330,7 @@ def last_code_index(src: str) -> int:
     return last
 
 
-def atomic_write(target: Path, content: str) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else 0o644
-    tmp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp:
-            tmp_path = Path(tmp.name)
-            tmp.write(content)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.chmod(tmp_path, mode)
-        os.replace(tmp_path, target)
-        tmp_path = None
-    finally:
-        if tmp_path is not None and tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-
-
-existed = path.exists()
-text = path.read_text(encoding="utf-8") if existed else "{\n}\n"
-
-try:
-    existing = parse_jsonc(text)
-except Exception as exc:
-    raise SystemExit(f"Refusing to modify invalid menu extension {path}: {exc}")
-
-if "setup.default.dictation.hex" in existing:
-    sys.exit(0)
-
-entry = (
+ENTRY = (
     '  "setup.default.dictation.hex": {'
     '"icon":"",'
     '"label":"Hex",'
@@ -256,32 +339,40 @@ entry = (
     '}'
 )
 
-idx = text.rfind("}")
-if idx == -1:
-    raise SystemExit(f"Refusing to modify {path}: missing closing brace")
 
-before = text[:idx]
-after = text[idx:]
+def add_hex_entry(raw):
+    text = raw if raw is not None else "{\n}\n"
+    try:
+        existing = parse_jsonc(text)
+    except Exception as exc:
+        raise SystemExit(f"Refusing to modify invalid menu extension {path}: {exc}")
 
-if existing:
-    last_idx = last_code_index(before)
-    if last_idx >= 0 and before[last_idx] not in (",", "{"):
-        before = before[: last_idx + 1] + "," + before[last_idx + 1 :]
+    if "setup.default.dictation.hex" in existing:
+        return None
 
-before_stripped = before.rstrip()
-new_text = before_stripped + "\n" + entry + "\n" + after
-if not new_text.endswith("\n"):
-    new_text += "\n"
+    idx = text.rfind("}")
+    if idx == -1:
+        raise SystemExit(f"Refusing to modify {path}: missing closing brace")
 
-# Validate the staged replacement before touching the live file.
-validated = parse_jsonc(new_text)
-if not isinstance(validated.get("setup.default.dictation.hex"), dict):
-    raise SystemExit("Staged menu extension failed validation")
+    before = text[:idx]
+    after = text[idx:]
+    if existing:
+        last_idx = last_code_index(before)
+        if last_idx >= 0 and before[last_idx] not in (",", "{"):
+            before = before[: last_idx + 1] + "," + before[last_idx + 1 :]
 
-if existed:
-    shutil.copy2(path, path.with_name(f"{path.name}.bak.{int(time.time())}"))
+    new_text = before.rstrip() + "\n" + ENTRY + "\n" + after
+    if not new_text.endswith("\n"):
+        new_text += "\n"
 
-atomic_write(path, new_text)
+    # Validate the staged replacement before touching the live file.
+    validated = parse_jsonc(new_text)
+    if not isinstance(validated.get("setup.default.dictation.hex"), dict):
+        raise SystemExit("Staged menu extension failed validation")
+    return new_text
+
+
+update_config(path, add_hex_entry)
 PY
 
 if (( ! SKIP_ACTIVATE )); then

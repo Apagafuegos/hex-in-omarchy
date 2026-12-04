@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 import stat
 import subprocess
@@ -96,8 +97,13 @@ def make_stub_bin(bin_dir: Path, name: str, body: str = "#!/usr/bin/env bash\nex
 HEX_STUB = """#!/usr/bin/env bash
 # Records every call; keeps a fake Launch at Login state in $HEX_LOGIN_FILE.
 printf '%s\\n' "$*" >> "$HEX_LOG"
+if [[ $1 == dictation && ${2:-} == cancel ]]; then
+  [[ -n ${HEX_ON_CANCEL:-} ]] && eval "$HEX_ON_CANCEL"
+  exit "${HEX_CANCEL_EXIT:-0}"
+fi
 if [[ $1 == launch-at-login ]]; then
   if [[ ${2:-} == on || ${2:-} == off ]]; then
+    [[ -n ${HEX_LOGIN_SET_EXIT:-} ]] && exit "$HEX_LOGIN_SET_EXIT"
     printf '%s\\n' "$2" > "$HEX_LOGIN_FILE"
   else
     state=$(cat "$HEX_LOGIN_FILE" 2>/dev/null || echo off)
@@ -129,13 +135,14 @@ def seed_installed(env: dict[str, str], login_before: str = "off") -> Path:
     return cfg
 
 
-def assert_still_installed(env: dict[str, str], cfg: Path) -> None:
+def assert_still_installed(env: dict[str, str], cfg: Path, hex_untouched: bool = True) -> None:
     local_bin = Path(env["HOME"]) / ".local" / "bin"
     assert (local_bin / "omarchy-dictation-hex").is_file(), "adapter removed before validation succeeded"
     assert (local_bin / "omarchy-install-dictation-hex").is_file()
     assert (cfg / "omarchy" / "plugins" / "hex.panel").is_dir()
     assert (cfg / "omarchy" / "defaults" / "dictation").read_text(encoding="utf-8") == "hex\n"
-    assert not any("launch-at-login" in c for c in hex_calls(env)), "Hex state changed before validation succeeded"
+    if hex_untouched:
+        assert not any("launch-at-login" in c for c in hex_calls(env)), "Hex state changed before validation succeeded"
 
 
 def isolated_env(tmp: Path) -> dict[str, str]:
@@ -364,10 +371,111 @@ def main() -> int:
                 assert not (Path(env["HOME"]) / ".local" / "bin" / "omarchy-dictation-hex").exists()
             else:
                 assert proc.returncode != 0
-                assert_still_installed(env, cfg)
+                assert_still_installed(env, cfg, hex_untouched=False)
                 shell_after = json.loads((cfg / "omarchy" / "shell.json").read_text(encoding="utf-8"))
                 assert {"id": "hex.panel"} in shell_after["bar"]["layout"]["right"]
                 assert not list((cfg / "omarchy").glob("*.tmp"))
+    checks += 1
+
+    # 10. A failed capture cancellation stops the uninstall before any change;
+    #     exit 3 (Hex not running) is treated as "nothing to cancel".
+    for cancel_exit, should_pass in ((1, False), (3, True)):
+        with tempfile.TemporaryDirectory(prefix=f"hex-uninstall-cancel-{cancel_exit}-") as raw_tmp:
+            tmp = Path(raw_tmp)
+            env = isolated_env(tmp)
+            cfg = seed_installed(env)
+            env["HEX_CANCEL_EXIT"] = str(cancel_exit)
+            proc = subprocess.run([str(UNINSTALL_SH)], env=env, capture_output=True, text=True, check=False)
+            if should_pass:
+                assert proc.returncode == 0, f"uninstall.sh failed:\n{proc.stdout}\n{proc.stderr}"
+                assert not (Path(env["HOME"]) / ".local" / "bin" / "omarchy-dictation-hex").exists()
+            else:
+                assert proc.returncode != 0, "uninstall.sh must stop when the active capture cannot be cancelled"
+                assert_still_installed(env, cfg)
+                assert (Path(env["XDG_STATE_HOME"]) / "hex-omarchy" / "launch-at-login.before").is_file()
+    checks += 1
+
+    # 11. A failed Launch at Login restore stops the uninstall and KEEPS the saved
+    #     state, so re-running restores the right value.
+    with tempfile.TemporaryDirectory(prefix="hex-uninstall-login-fail-") as raw_tmp:
+        tmp = Path(raw_tmp)
+        env = isolated_env(tmp)
+        cfg = seed_installed(env, "on")
+        state = Path(env["XDG_STATE_HOME"]) / "hex-omarchy" / "launch-at-login.before"
+        env["HEX_LOGIN_SET_EXIT"] = "1"
+        proc = subprocess.run([str(UNINSTALL_SH)], env=env, capture_output=True, text=True, check=False)
+        assert proc.returncode != 0, "uninstall.sh must stop when Launch at Login cannot be restored"
+        assert state.read_text(encoding="utf-8") == "on\n", "saved Launch at Login state was discarded"
+        local_bin = Path(env["HOME"]) / ".local" / "bin"
+        assert (local_bin / "omarchy-dictation-hex").is_file()
+        assert (cfg / "omarchy" / "defaults" / "dictation").read_text(encoding="utf-8") == "hex\n"
+        shell_now = json.loads((cfg / "omarchy" / "shell.json").read_text(encoding="utf-8"))
+        assert {"id": "hex.panel"} in shell_now["bar"]["layout"]["right"]
+
+        del env["HEX_LOGIN_SET_EXIT"]
+        proc = subprocess.run([str(UNINSTALL_SH)], env=env, capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"re-run failed:\n{proc.stdout}\n{proc.stderr}"
+        assert Path(env["HEX_LOGIN_FILE"]).read_text(encoding="utf-8").strip() == "on"
+        assert not state.exists()
+    checks += 1
+
+    # 12. Edits made to shared configs after validation are preserved, not
+    #     overwritten by an earlier snapshot.
+    with tempfile.TemporaryDirectory(prefix="hex-uninstall-concurrent-") as raw_tmp:
+        tmp = Path(raw_tmp)
+        env = isolated_env(tmp)
+        cfg = seed_installed(env)
+        shell_json = cfg / "omarchy" / "shell.json"
+        menu_ext = cfg / "omarchy" / "extensions" / "omarchy-menu.jsonc"
+        # Simulate another tool editing both files while dictation is handed off.
+        env["HEX_ON_CANCEL"] = (
+            f"python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d[\"userEdit\"]=1; "
+            f"open(p,\"w\").write(json.dumps(d))' {shell_json}; "
+            f"sed -i 's|^{{|{{\\n  \"user.added\": {{\"label\": \"Mine\"}},|' {menu_ext}"
+        )
+        proc = subprocess.run([str(UNINSTALL_SH)], env=env, capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"uninstall.sh failed:\n{proc.stdout}\n{proc.stderr}"
+        shell_after = json.loads(shell_json.read_text(encoding="utf-8"))
+        assert shell_after.get("userEdit") == 1, "concurrent shell.json edit was overwritten"
+        assert "hex.panel" not in json.dumps(shell_after)
+        menu_after = json.loads(strip_jsonc(menu_ext.read_text(encoding="utf-8")))
+        assert "user.added" in menu_after, "concurrent menu edit was overwritten"
+        assert "setup.default.dictation.hex" not in menu_after
+    checks += 1
+
+    # 13. Replacements and backups keep the live file's group, mode and access ACL.
+    if shutil.which("setfacl") and shutil.which("getfacl"):
+        groups = [g for g in os.getgroups() if g != os.getgid()]
+        with tempfile.TemporaryDirectory(prefix="hex-uninstall-acl-") as raw_tmp:
+            tmp = Path(raw_tmp)
+            env = isolated_env(tmp)
+            cfg = seed_installed(env)
+            shell_json = cfg / "omarchy" / "shell.json"
+            if groups:
+                os.chown(shell_json, -1, groups[0])
+            shell_json.chmod(0o640)
+            subprocess.run(["setfacl", "-m", "u:root:r", str(shell_json)], check=True)
+
+            def access(p: Path) -> tuple[int, int, str]:
+                acl = subprocess.run(["getfacl", "-cp", str(p)], capture_output=True, text=True, check=True).stdout
+                return p.stat().st_gid, stat.S_IMODE(p.stat().st_mode), acl
+
+            before = access(shell_json)
+            proc = subprocess.run([str(UNINSTALL_SH)], env=env, capture_output=True, text=True, check=False)
+            assert proc.returncode == 0, f"uninstall.sh failed:\n{proc.stdout}\n{proc.stderr}"
+            assert "hex.panel" not in shell_json.read_text(encoding="utf-8")
+            assert access(shell_json) == before, f"access changed: {before} -> {access(shell_json)}"
+            backups = list(shell_json.parent.glob("shell.json.bak.*"))
+            assert backups and all(access(b) == before for b in backups), "backup widened access"
+        checks += 1
+
+    # 14. The safe-publish helper is identical in every script that writes configs.
+    blocks = []
+    for script in (INSTALL_SH, UNINSTALL_SH, ACTIVATE_BIN):
+        src = script.read_text(encoding="utf-8")
+        start = src.index("# >>> safe-publish")
+        blocks.append(src[start:src.index("# <<< safe-publish", start)])
+    assert all(b == blocks[0] for b in blocks), "safe-publish helper copies have drifted"
     checks += 1
 
     print(json.dumps({"installer_atomic_checks": checks, "failed": 0}))
