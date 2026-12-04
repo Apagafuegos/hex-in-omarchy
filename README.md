@@ -68,6 +68,7 @@ omarchy-shell hex refresh      # Refresh live state
 omarchy plugin validate .
 python3 tests/status_contract.py
 python3 tests/qml_logic.py
+python3 tests/installer_atomic.py
 ```
 
 ## Uninstall

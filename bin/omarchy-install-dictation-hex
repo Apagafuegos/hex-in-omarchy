@@ -33,25 +33,47 @@ fi
 if command -v omarchy-dictation-use >/dev/null 2>&1; then
   omarchy-dictation-use hex
 else
-  mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/defaults"
-  printf 'hex\n' > "${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/defaults/dictation"
+  defaults_dir="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/defaults"
+  defaults_file="$defaults_dir/dictation"
+  mkdir -p "$defaults_dir"
+  tmp_default=$(mktemp "$defaults_dir/.dictation.XXXXXX")
+  trap 'rm -f "${tmp_default:-}"' EXIT
+  printf 'hex\n' > "$tmp_default"
+  mv -f "$tmp_default" "$defaults_file"
+  tmp_default=""
 fi
 
 # Update ~/.config/omarchy/shell.json: swap superwhisper.panel -> hex.panel
 # (or add hex.panel to the right section) and hide Hex's duplicate tray item.
 SHELL_JSON="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/shell.json"
 if [[ -f $SHELL_JSON ]]; then
-  cp "$SHELL_JSON" "$SHELL_JSON.bak.$(date +%s)"
   python3 - "$SHELL_JSON" <<'PY'
 import json
+import os
+import shutil
+import stat
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 path = Path(sys.argv[1])
-data = json.loads(path.read_text(encoding="utf-8"))
+raw = path.read_text(encoding="utf-8")
+try:
+    data = json.loads(raw)
+except Exception as exc:
+    raise SystemExit(f"Refusing to modify invalid shell config {path}: {exc}")
+
+if not isinstance(data, dict):
+    raise SystemExit(f"Refusing to modify {path}: root must be a JSON object")
 
 bar = data.setdefault("bar", {})
+if not isinstance(bar, dict):
+    raise SystemExit(f"Refusing to modify {path}: 'bar' must be a JSON object")
 layout = bar.setdefault("layout", {})
+if not isinstance(layout, dict):
+    raise SystemExit(f"Refusing to modify {path}: 'bar.layout' must be a JSON object")
+
 sections = ("left", "centerBegin", "center", "centerEnd", "right", "tray")
 
 def entry_id(item):
@@ -123,7 +145,39 @@ disabled = data.get("disabledPlugins")
 if isinstance(disabled, list):
     data["disabledPlugins"] = [p for p in disabled if p != "hex.panel"]
 
-path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+rendered = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+# Validate the staged replacement before touching the live file.
+validated = json.loads(rendered)
+if not isinstance(validated, dict) or not isinstance(validated.get("bar", {}).get("layout"), dict):
+    raise SystemExit("Staged shell.json failed validation")
+
+if rendered == raw:
+    sys.exit(0)
+
+shutil.copy2(path, path.with_name(f"{path.name}.bak.{int(time.time())}"))
+
+mode = stat.S_IMODE(path.stat().st_mode)
+tmp_path = None
+try:
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        delete=False,
+    ) as tmp:
+        tmp_path = Path(tmp.name)
+        tmp.write(rendered)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.chmod(tmp_path, mode)
+    os.replace(tmp_path, path)
+    tmp_path = None
+finally:
+    if tmp_path is not None and tmp_path.exists():
+        tmp_path.unlink(missing_ok=True)
 PY
 fi
 

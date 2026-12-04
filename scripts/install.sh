@@ -76,21 +76,175 @@ install -m 0755 "$REPO_DIR/bin/omarchy-install-dictation-hex" "$LOCAL_BIN/omarch
 
 echo "==> Adding Hex to Omarchy menu (Setup > Defaults > Dictation > Hex)"
 mkdir -p "$(dirname "$MENU_EXT")"
-if [[ ! -f $MENU_EXT ]]; then
-  printf '{\n}\n' > "$MENU_EXT"
-else
-  cp "$MENU_EXT" "$MENU_EXT.bak.$(date +%s)"
-fi
 
 python3 - "$MENU_EXT" <<'PY'
-import re
+import json
+import os
+import shutil
+import stat
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 path = Path(sys.argv[1])
-text = path.read_text(encoding="utf-8")
 
-if '"setup.default.dictation.hex"' in text:
+
+def strip_jsonc(src: str) -> str:
+    out = []
+    i = 0
+    n = len(src)
+    in_str = False
+    escaped = False
+    while i < n:
+        ch = src[i]
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and src[i + 1] == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and src[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
+                i += 1
+            if i + 1 >= n:
+                raise ValueError("unterminated block comment in JSONC")
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    no_comments = "".join(out)
+    # Remove trailing commas before } or ] outside strings.
+    cleaned = []
+    in_str = False
+    escaped = False
+    m = len(no_comments)
+    i = 0
+    while i < m:
+        ch = no_comments[i]
+        if in_str:
+            cleaned.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            cleaned.append(ch)
+            i += 1
+        elif ch == ",":
+            j = i + 1
+            while j < m and no_comments[j] in " \t\r\n":
+                j += 1
+            if j < m and no_comments[j] in "}]":
+                i += 1
+                continue
+            cleaned.append(ch)
+            i += 1
+        else:
+            cleaned.append(ch)
+            i += 1
+    return "".join(cleaned)
+
+
+def parse_jsonc(src: str) -> dict:
+    parsed = json.loads(strip_jsonc(src))
+    if not isinstance(parsed, dict):
+        raise ValueError("JSONC root must be an object")
+    return parsed
+
+
+def last_code_index(src: str) -> int:
+    """Return index of the last non-whitespace, non-comment character in src."""
+    last = -1
+    i = 0
+    n = len(src)
+    in_str = False
+    escaped = False
+    while i < n:
+        ch = src[i]
+        if in_str:
+            last = i
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            last = i
+            i += 1
+        elif ch == "/" and i + 1 < n and src[i + 1] == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and src[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
+                i += 1
+            i += 2
+        elif ch in " \t\r\n":
+            i += 1
+        else:
+            last = i
+            i += 1
+    return last
+
+
+def atomic_write(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else 0o644
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(content)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+existed = path.exists()
+text = path.read_text(encoding="utf-8") if existed else "{\n}\n"
+
+try:
+    existing = parse_jsonc(text)
+except Exception as exc:
+    raise SystemExit(f"Refusing to modify invalid menu extension {path}: {exc}")
+
+if "setup.default.dictation.hex" in existing:
     sys.exit(0)
 
 entry = (
@@ -104,21 +258,30 @@ entry = (
 
 idx = text.rfind("}")
 if idx == -1:
-    path.write_text("{\n" + entry + "\n}\n", encoding="utf-8")
-    sys.exit(0)
+    raise SystemExit(f"Refusing to modify {path}: missing closing brace")
 
-before = text[:idx].rstrip()
+before = text[:idx]
 after = text[idx:]
 
-# Strip single-line comments to determine if there is already a key before '}'.
-uncommented = "\n".join(
-    line for line in before.splitlines() if not re.match(r"^\s*//", line)
-).strip()
-has_existing_entries = len(uncommented) > 1  # more than just '{'
+if existing:
+    last_idx = last_code_index(before)
+    if last_idx >= 0 and before[last_idx] not in (",", "{"):
+        before = before[: last_idx + 1] + "," + before[last_idx + 1 :]
 
-sep = ",\n" if (has_existing_entries and not before.endswith(",")) else "\n"
-new_text = before + sep + entry + "\n" + after
-path.write_text(new_text, encoding="utf-8")
+before_stripped = before.rstrip()
+new_text = before_stripped + "\n" + entry + "\n" + after
+if not new_text.endswith("\n"):
+    new_text += "\n"
+
+# Validate the staged replacement before touching the live file.
+validated = parse_jsonc(new_text)
+if not isinstance(validated.get("setup.default.dictation.hex"), dict):
+    raise SystemExit("Staged menu extension failed validation")
+
+if existed:
+    shutil.copy2(path, path.with_name(f"{path.name}.bak.{int(time.time())}"))
+
+atomic_write(path, new_text)
 PY
 
 if (( ! SKIP_ACTIVATE )); then
