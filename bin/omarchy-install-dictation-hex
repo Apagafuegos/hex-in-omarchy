@@ -67,15 +67,19 @@ mode, path = sys.argv[1], Path(sys.argv[2])
 #     uncommitted revision live), and any still-newer save that landed
 #     meanwhile stays live.
 #   * Nothing anyone else wrote is deleted or left under a temporary name: once
-#     committed, verified regular-file bytes from the displaced original (or any
-#     superseded concurrent save) are copied into a fresh private backup inode
+#     committed, regular-file bytes are copied into a fresh private backup inode
 #     (<name>.bak.<timestamp>) without mutating the displaced inode or any other
-#     hard links to it. Displaced symlinks are never followed or linked as live
-#     symlinks (their target text is recorded in a fresh private .symlink note),
-#     and other non-regular file types are handled without following them.
+#     hard links to it. A kernel write lease proves no other process has the
+#     displaced inode open before it is unlinked; when a writer may still hold
+#     it open, the inode itself is preserved untouched in a private
+#     .<name>.recovery.<timestamp> directory, so saves that land later are not
+#     lost. Displaced symlinks are never followed or linked as live symlinks
+#     (their target text is recorded in a fresh private .symlink note), and other
+#     non-regular file types are handled without following them.
 import contextlib
 import ctypes
 import errno
+import fcntl
 import os
 import secrets
 import signal
@@ -88,6 +92,10 @@ DEFAULT_ACL_XATTR = "system.posix_acl_default"
 _STAGE_NAME = "staged"
 _RENAME_EXCHANGE = 2
 _MAX_SWAPS = 1000
+_F_SETLEASE = getattr(fcntl, "F_SETLEASE", None)
+_F_WRLCK = getattr(fcntl, "F_WRLCK", 1)
+_F_UNLCK = getattr(fcntl, "F_UNLCK", 2)
+_SIGIO = getattr(signal, "SIGIO", None)
 _NO_ACL = {errno.ENODATA, errno.EOPNOTSUPP, errno.ENOTSUP}
 _NO_EXCHANGE = {errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP}
 _TERM_SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
@@ -416,6 +424,122 @@ def _stage(snap, data):
         raise
 
 
+def _open_private_recovery_dir(target_dir_fd, target):
+    """Create a private 0700 directory that can preserve a displaced inode."""
+    stamp = int(time.time())
+    for n in range(1000):
+        recovery_name = f".{target.name}.recovery.{stamp}" + (f".{n}" if n else "")
+        try:
+            os.mkdir(recovery_name, 0o700, dir_fd=target_dir_fd)
+        except FileExistsError:
+            continue
+        recovery_fd = None
+        try:
+            recovery_fd = os.open(
+                recovery_name,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=target_dir_fd,
+            )
+            for attr in (ACL_XATTR, DEFAULT_ACL_XATTR):
+                try:
+                    os.removexattr(recovery_fd, attr)
+                except OSError as exc:
+                    if exc.errno not in _NO_ACL:
+                        raise
+            os.fchmod(recovery_fd, 0o700)
+            st = os.fstat(recovery_fd)
+            if (
+                st.st_uid != os.geteuid()
+                or stat.S_IMODE(st.st_mode) != 0o700
+                or _read_acl(recovery_fd, target) is not None
+            ):
+                _fail(target, "a private recovery directory could not be created")
+            return recovery_fd, recovery_name
+        except BaseException:
+            if recovery_fd is not None:
+                os.close(recovery_fd)
+            try:
+                os.rmdir(recovery_name, dir_fd=target_dir_fd)
+            except OSError:
+                pass
+            raise
+    raise FileExistsError(f"no free recovery directory name for {target}")
+
+
+def _preserve_displaced_inode(stage_fd, stage_entry, target_dir_fd, target):
+    """Link a possibly still-open displaced inode into a private recovery directory.
+
+    A writer that already had the old inode open keeps writing after the exchange.
+    Linking that inode (instead of only copying bytes) is the only way to keep its
+    later saves; the 0700 parent contains the inode's existing access bits rather
+    than exposing them in the target directory.
+    """
+    recovery_fd, recovery_name = _open_private_recovery_dir(target_dir_fd, target)
+    stamp = int(time.time())
+    try:
+        for n in range(1000):
+            backup_name = f"{target.name}.bak.{stamp}" + (f".{n}" if n else "")
+            try:
+                os.link(
+                    stage_entry,
+                    backup_name,
+                    src_dir_fd=stage_fd,
+                    dst_dir_fd=recovery_fd,
+                    follow_symlinks=False,
+                )
+            except FileExistsError:
+                continue
+            _fsync_dir_fd(recovery_fd)
+            os.unlink(stage_entry, dir_fd=stage_fd)
+            _fsync_dir_fd(target_dir_fd)
+            return target.with_name(recovery_name) / backup_name
+        raise FileExistsError(f"no free recovery name for {target}")
+    finally:
+        os.close(recovery_fd)
+
+
+@contextlib.contextmanager
+def _hold_write_lease(fd):
+    """Hold a write lease when the kernel can prove no other process has `fd` open.
+
+    F_SETLEASE fails while another process has the inode open, so a granted
+    lease rules out an existing or future writer until it is released. Yield
+    None when the kernel cannot provide that proof (another opener, an
+    unsupported filesystem, or missing ownership); otherwise yield a callable
+    that becomes False if another process tries to open the inode.
+    """
+    if _F_SETLEASE is None or _SIGIO is None:
+        yield None
+        return
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {_SIGIO})
+    held = False
+    try:
+        try:
+            fcntl.fcntl(fd, _F_SETLEASE, _F_WRLCK)
+            held = True
+        except OSError as exc:
+            if exc.errno not in {
+                errno.EAGAIN,
+                errno.EACCES,
+                errno.EPERM,
+                errno.EINVAL,
+                errno.ENOSYS,
+                errno.EOPNOTSUPP,
+                errno.ENOTSUP,
+            }:
+                raise
+        yield (lambda: not (signal.sigpending() & {_SIGIO})) if held else None
+    finally:
+        if held:
+            try:
+                fcntl.fcntl(fd, _F_SETLEASE, _F_UNLCK)
+            except OSError:
+                pass
+        while signal.sigpending() & {_SIGIO}:
+            signal.sigwait({_SIGIO})
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+
+
 def _write_private_backup(stage_fd, target_dir_fd, target, data, owner_uid, private_mode, suffix=""):
     """Write `data` into a fresh, strictly private backup inode inside the 0700
     staging directory, fsync it, and link it into `target_dir_fd`."""
@@ -469,9 +593,12 @@ def _write_private_backup(stage_fd, target_dir_fd, target, data, owner_uid, priv
 def _keep_as_backup(stage_fd, stage_entry, target_dir_fd, target, verified_entry=None):
     """Preserve a displaced entry without mutating its inode or following non-regular types.
 
-    * Regular file: copy verified bytes into a fresh private (<= 0600, no ACL)
-      backup inode and unlink the displaced entry, leaving any other hard links
-      to the displaced inode completely untouched.
+    * Regular file: copy bytes read under a kernel write lease into a fresh private
+      (<= 0600, no ACL) backup inode, leaving any other hard links to the
+      displaced inode completely untouched. If another process may still write
+      to the displaced inode (the lease cannot be granted), the inode itself is
+      linked, untouched, into a private .<name>.recovery.<timestamp> directory
+      before the staging entry is removed.
     * Symlink: read its raw target with O_NOFOLLOW/readlink and record it in a
       fresh private regular file (<name>.bak.<ts>.symlink); never link a live
       symlink into the target directory.
@@ -480,32 +607,44 @@ def _keep_as_backup(stage_fd, stage_entry, target_dir_fd, target, verified_entry
     """
     st = os.lstat(stage_entry, dir_fd=stage_fd)
     if stat.S_ISREG(st.st_mode):
+        close_src = False
         if (
             verified_entry is not None
             and verified_entry.fd is not None
             and (st.st_dev, st.st_ino) == (verified_entry.stat.st_dev, verified_entry.stat.st_ino)
         ):
-            data = verified_entry.data
-            owner_uid = verified_entry.stat.st_uid
-            private_mode = stat.S_IMODE(verified_entry.stat.st_mode) & 0o600
+            src_fd = verified_entry.fd
         else:
             src_fd = os.open(
                 stage_entry,
                 os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                 dir_fd=stage_fd,
             )
-            try:
+            close_src = True
+        try:
+            src_st = os.fstat(src_fd)
+            if not stat.S_ISREG(src_st.st_mode):
+                return None
+            backup = None
+            with _hold_write_lease(src_fd) as lease:
                 src_st = os.fstat(src_fd)
-                if not stat.S_ISREG(src_st.st_mode):
-                    return None
                 data = _read_all(src_fd)
                 owner_uid = src_st.st_uid if os.geteuid() == 0 else os.geteuid()
                 private_mode = stat.S_IMODE(src_st.st_mode) & 0o600
-            finally:
+                if lease is not None and lease():
+                    backup = _write_private_backup(
+                        stage_fd, target_dir_fd, target, data, owner_uid, private_mode
+                    )
+                    if lease():
+                        os.unlink(stage_entry, dir_fd=stage_fd)
+                        return backup
+            recovery = _preserve_displaced_inode(stage_fd, stage_entry, target_dir_fd, target)
+            if backup is None:
+                _write_private_backup(stage_fd, target_dir_fd, target, data, owner_uid, private_mode)
+            return recovery
+        finally:
+            if close_src:
                 os.close(src_fd)
-        backup = _write_private_backup(stage_fd, target_dir_fd, target, data, owner_uid, private_mode)
-        os.unlink(stage_entry, dir_fd=stage_fd)
-        return backup
     if stat.S_ISLNK(st.st_mode):
         link_target = os.readlink(stage_entry, dir_fd=stage_fd)
         note = b"symlink -> " + os.fsencode(link_target) + b"\n"

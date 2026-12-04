@@ -10,7 +10,9 @@ import shutil
 from pathlib import Path
 import stat
 import subprocess
+import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL_SH = ROOT / "scripts" / "install.sh"
@@ -1103,6 +1105,87 @@ def main() -> int:
                 assert str(secret) in sym_notes[0].read_text(encoding="utf-8")
                 assert (stat.S_IMODE(secret.stat().st_mode), acl_text(secret) if has_acl_tools else "") == secret_before
             assert not leftovers(tmp)
+    checks += 1
+
+    # 28. A writer that already has the original file open keeps writing after
+    #     the exchange. The displaced inode is preserved untouched in a private
+    #     recovery directory, so its later save is never lost, while the visible
+    #     backup stays a fresh private inode.
+    with tempfile.TemporaryDirectory(prefix="hex-safe-publish-open-writer-") as raw_tmp:
+        tmp = Path(raw_tmp)
+        live = tmp / "shell.json"
+        live.write_text('{"a": 1}\n', encoding="utf-8")
+        live.chmod(0o640)
+        if has_acl_tools:
+            subprocess.run(["setfacl", "-m", "u:root:r", str(live)], check=True)
+        orig_ino = live.stat().st_ino
+        orig_meta = (stat.S_IMODE(live.stat().st_mode), acl_text(live) if has_acl_tools else "")
+        ready = tmp / "writer-ready"
+        go = tmp / "writer-go"
+        payload = '{"a": 1, "user": "late"}\n'
+        writer = tmp / "writer.py"
+        writer.write_text(
+            "import os, time\n"
+            f"fd = os.open({str(live)!r}, os.O_RDWR)\n"
+            f"open({str(ready)!r}, 'w').close()\n"
+            f"while not os.path.exists({str(go)!r}): time.sleep(0.01)\n"
+            "os.ftruncate(fd, 0)\n"
+            f"os.write(fd, {payload!r}.encode())\n"
+            "os.fsync(fd)\n"
+            "os.close(fd)\n",
+            encoding="utf-8",
+        )
+        child = subprocess.Popen([sys.executable, str(writer)])
+        real_write_private = sp["_write_private_backup"]
+        triggered = []
+
+        def release_writer(*args, **kwargs):
+            if not triggered:
+                triggered.append(True)
+                go.write_text("go", encoding="utf-8")
+                child.wait(timeout=10)
+            return real_write_private(*args, **kwargs)
+
+        try:
+            for _ in range(500):
+                if ready.exists():
+                    break
+                time.sleep(0.01)
+            assert ready.exists(), "writer never opened the live file"
+            sp["_write_private_backup"] = release_writer
+            assert sp["update_config"](live, add_key("hex")) is True
+        finally:
+            sp["_write_private_backup"] = real_write_private
+            go.write_text("go", encoding="utf-8")
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=10)
+        assert triggered
+        assert json.loads(live.read_text(encoding="utf-8")) == {"a": 1, "hex": True}
+        recoveries = list(tmp.glob(".shell.json.recovery.*"))
+        assert len(recoveries) == 1, recoveries
+        recovery_dir = recoveries[0]
+        assert stat.S_IMODE(recovery_dir.stat().st_mode) == 0o700, oct(recovery_dir.stat().st_mode)
+        if has_acl_tools:
+            assert "user:root" not in acl_text(recovery_dir), acl_text(recovery_dir)
+        recovered = list(recovery_dir.iterdir())
+        assert len(recovered) == 1, recovered
+        assert json.loads(recovered[0].read_text(encoding="utf-8")) == json.loads(payload)
+        assert recovered[0].stat().st_ino == orig_ino, "recovery must preserve the displaced inode"
+        recovered_meta = (
+            stat.S_IMODE(recovered[0].stat().st_mode),
+            acl_text(recovered[0]) if has_acl_tools else "",
+        )
+        assert recovered_meta == orig_meta, "recovery mutated the displaced inode"
+        backups = list(tmp.glob("shell.json.bak.*"))
+        assert len(backups) == 1, backups
+        assert backups[0].stat().st_ino != orig_ino, "visible backup must be a fresh private inode"
+        assert (stat.S_IMODE(backups[0].stat().st_mode) & 0o077) == 0, oct(backups[0].stat().st_mode)
+        if has_acl_tools:
+            assert "user:root" not in acl_text(backups[0]), acl_text(backups[0])
+        assert not leftovers(tmp)
     checks += 1
 
     # 25. Uninstall does not rewrite an already-clean shell.json and refuses non-object 'bar'.
