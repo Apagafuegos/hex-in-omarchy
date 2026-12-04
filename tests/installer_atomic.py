@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -166,6 +167,33 @@ def isolated_env(tmp: Path) -> dict[str, str]:
     }
 
 
+def load_safe_publish() -> dict:
+    """Load the shared safe-publish helper (as embedded in uninstall.sh) into a namespace."""
+    src = UNINSTALL_SH.read_text(encoding="utf-8")
+    start = src.index("# >>> safe-publish")
+    block = src[start:src.index("# <<< safe-publish", start)]
+    ns: dict = {"__name__": "safe_publish"}
+    exec(compile(block, "safe-publish", "exec"), ns)
+    return ns
+
+
+def leftovers(directory: Path) -> list[Path]:
+    return sorted(directory.glob(".*.tmp"))
+
+
+def acl_text(p: Path) -> str:
+    return subprocess.run(["getfacl", "-cp", str(p)], capture_output=True, text=True, check=True).stdout
+
+
+def add_key(key: str):
+    """A transform that adds `key` to a JSON object, like the installers' edits do."""
+    def transform(raw):
+        data = json.loads(raw)
+        data[key] = True
+        return json.dumps(data) + "\n"
+    return transform
+
+
 def main() -> int:
     checks = 0
 
@@ -175,8 +203,8 @@ def main() -> int:
         assert ".write_text(" not in src, f"{script.name} must not call .write_text() directly on live configs"
         assert '> "$MENU_EXT"' not in src, f"{script.name} must not truncate live $MENU_EXT via shell redirection"
         assert '> "$SHELL_JSON"' not in src, f"{script.name} must not truncate live $SHELL_JSON via shell redirection"
-        assert "os.replace(" in src, f"{script.name} must publish staged replacements atomically with os.replace()"
-        assert "os.fsync(" in src, f"{script.name} must fsync staged replacements before os.replace()"
+        assert "_RENAME_EXCHANGE" in src, f"{script.name} must publish staged replacements with an atomic exchange"
+        assert "os.fsync(" in src, f"{script.name} must fsync staged replacements before publishing them"
     checks += 1
 
     # 2. Fresh install (missing menu extension) creates valid JSONC, updates shell.json, sets dictation default atomically.
@@ -461,13 +489,208 @@ def main() -> int:
                 return p.stat().st_gid, stat.S_IMODE(p.stat().st_mode), acl
 
             before = access(shell_json)
+            old_backups = set(shell_json.parent.glob("shell.json.bak.*"))
             proc = subprocess.run([str(UNINSTALL_SH)], env=env, capture_output=True, text=True, check=False)
             assert proc.returncode == 0, f"uninstall.sh failed:\n{proc.stdout}\n{proc.stderr}"
             assert "hex.panel" not in shell_json.read_text(encoding="utf-8")
             assert access(shell_json) == before, f"access changed: {before} -> {access(shell_json)}"
-            backups = list(shell_json.parent.glob("shell.json.bak.*"))
-            assert backups and all(access(b) == before for b in backups), "backup widened access"
+            backups = set(shell_json.parent.glob("shell.json.bak.*")) - old_backups
+            assert len(backups) == 1 and all(access(b) == before for b in backups), "backup widened access"
+            assert old_backups <= set(shell_json.parent.glob("shell.json.bak.*")), "earlier backup overwritten"
         checks += 1
+
+
+    sp = load_safe_publish()
+    has_acl_tools = bool(shutil.which("setfacl") and shutil.which("getfacl"))
+
+    # 15. A staged file has the live file's final owner, group, mode and ACL
+    #     before any byte is written to it, including when the directory's
+    #     default ACL would otherwise be inherited; nothing broader is ever visible.
+    if has_acl_tools:
+        groups = [g for g in os.getgroups() if g != os.getgid()]
+        for live_acl in (True, False):
+            with tempfile.TemporaryDirectory(prefix="hex-safe-publish-order-") as raw_tmp:
+                tmp = Path(raw_tmp)
+                live = tmp / "shell.json"
+                live.write_text('{"a": 1}\n', encoding="utf-8")
+                if groups:
+                    os.chown(live, -1, groups[0])
+                live.chmod(0o640)
+                if live_acl:
+                    subprocess.run(["setfacl", "-m", "u:root:r,g::-", str(live)], check=True)
+                # A default ACL that a careless stage would inherit and widen.
+                subprocess.run(["setfacl", "-d", "-m", "u:root:rwx,g::rwx,o::rwx", str(tmp)], check=True)
+                want = (live.stat().st_gid, stat.S_IMODE(live.stat().st_mode), acl_text(live))
+
+                seen = []
+                real_write_all = sp["_write_all"]
+
+                def checked_write_all(fd, data, _real=real_write_all, _seen=seen):
+                    st = os.fstat(fd)
+                    staged_acl = acl_text(Path(f"/proc/{os.getpid()}/fd/{fd}"))
+                    _seen.append((st.st_gid, stat.S_IMODE(st.st_mode), staged_acl))
+                    _real(fd, data)
+
+                sp["_write_all"] = checked_write_all
+                try:
+                    assert sp["update_config"](live, add_key("b")) is True
+                finally:
+                    sp["_write_all"] = real_write_all
+                assert seen and all(state == want for state in seen), f"staged before access was final: {seen} != {want}"
+                assert json.loads(live.read_text(encoding="utf-8")) == {"a": 1, "b": True}
+                assert (live.stat().st_gid, stat.S_IMODE(live.stat().st_mode), acl_text(live)) == want
+                assert not leftovers(tmp)
+        checks += 1
+
+    # 16. An ACL that cannot be read (or reproduced) fails closed: nothing changes.
+    with tempfile.TemporaryDirectory(prefix="hex-safe-publish-acl-error-") as raw_tmp:
+        tmp = Path(raw_tmp)
+        live = tmp / "shell.json"
+        live.write_text('{"a": 1}\n', encoding="utf-8")
+        live.chmod(0o640)
+        before_stat = live.stat()
+        real_getxattr = os.getxattr
+        real_fchown = os.fchown
+
+        def failing_getxattr(*args, **kwargs):
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+        for broken in ("read", "set"):
+            if broken == "read":
+                os.getxattr = failing_getxattr
+            else:
+                def failing_fchown(*args, **kwargs):
+                    raise OSError(errno.EPERM, os.strerror(errno.EPERM))
+                os.fchown = failing_fchown
+            try:
+                for fn in ("check_config", "update_config"):
+                    try:
+                        sp[fn](live, add_key("b"))
+                    except SystemExit as exc:
+                        assert "left untouched" in str(exc), exc
+                    else:
+                        raise AssertionError(f"{fn} must refuse when access cannot be {broken}")
+            finally:
+                os.getxattr = real_getxattr
+                os.fchown = real_fchown
+            assert live.read_text(encoding="utf-8") == '{"a": 1}\n'
+            assert live.stat().st_ino == before_stat.st_ino
+            assert not leftovers(tmp) and not list(tmp.glob("*.bak.*"))
+    checks += 1
+
+    # 17. A save that lands between reading the file and swapping it in is never
+    #     lost: whether it replaces the file (editors, the Omarchy shell) or
+    #     rewrites it in place, the swap is undone and the change is rebuilt
+    #     from that save. If a still newer save also lands, both are kept.
+    for style in ("rename", "in-place", "double"):
+        with tempfile.TemporaryDirectory(prefix=f"hex-safe-publish-race-{style}-") as raw_tmp:
+            tmp = Path(raw_tmp)
+            live = tmp / "shell.json"
+            live.write_text('{"a": 1}\n', encoding="utf-8")
+            real_exchange = sp["_exchange"]
+            calls = []
+
+            def save(text, how):
+                if how == "rename":
+                    side = tmp / "editor-save"
+                    side.write_text(text, encoding="utf-8")
+                    os.replace(side, live)
+                else:
+                    with open(live, "r+", encoding="utf-8") as fh:
+                        fh.write(text)
+                        fh.truncate()
+
+            def racing_exchange(a, b, _real=real_exchange, _calls=calls, _style=style):
+                _calls.append((a, b))
+                if len(_calls) == 1:
+                    save('{"a": 1, "user": 1}\n', "in-place" if _style == "in-place" else "rename")
+                _real(a, b)
+                if len(_calls) == 1 and _style == "double":
+                    save('{"a": 1, "user": 2}\n', "rename")
+
+            sp["_exchange"] = racing_exchange
+            try:
+                assert sp["update_config"](live, add_key("hex")) is True
+            finally:
+                sp["_exchange"] = real_exchange
+            final = json.loads(live.read_text(encoding="utf-8"))
+            expected_user = 2 if style == "double" else 1
+            assert final == {"a": 1, "user": expected_user, "hex": True}, (style, final)
+            kept = [json.loads(b.read_text(encoding="utf-8")) for b in tmp.glob("shell.json.bak.*")]
+            if style == "double":
+                assert {"a": 1, "user": 1} in kept, f"interrupted save discarded: {kept}"
+            assert not leftovers(tmp), leftovers(tmp)
+    checks += 1
+
+    # 18. A symlinked config (dotfiles) stays a symlink; its target is updated
+    #     and keeps its access, end to end through install and uninstall.
+    with tempfile.TemporaryDirectory(prefix="hex-installer-symlink-") as raw_tmp:
+        tmp = Path(raw_tmp)
+        env = isolated_env(tmp)
+        cfg = Path(env["XDG_CONFIG_HOME"])
+        dotfiles = tmp / "dotfiles"
+        dotfiles.mkdir()
+        real_shell = dotfiles / "shell.json"
+        real_shell.write_text(json.dumps({"version": 1, "bar": {"layout": {"right": [{"id": "omarchy.tray"}]}}}) + "\n")
+        real_shell.chmod(0o600)
+        real_menu = dotfiles / "omarchy-menu.jsonc"
+        real_menu.write_text('{\n  // mine\n}\n', encoding="utf-8")
+        (cfg / "omarchy" / "extensions").mkdir(parents=True)
+        shell_link = cfg / "omarchy" / "shell.json"
+        menu_link = cfg / "omarchy" / "extensions" / "omarchy-menu.jsonc"
+        shell_link.symlink_to(real_shell)
+        menu_link.symlink_to(real_menu)
+
+        proc = subprocess.run([str(INSTALL_SH)], env=env, capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"install.sh failed:\n{proc.stdout}\n{proc.stderr}"
+        assert shell_link.is_symlink() and menu_link.is_symlink(), "install replaced a symlink"
+        assert "hex.panel" in real_shell.read_text(encoding="utf-8")
+        assert "setup.default.dictation.hex" in real_menu.read_text(encoding="utf-8")
+        assert stat.S_IMODE(real_shell.stat().st_mode) == 0o600
+
+        proc = subprocess.run([str(UNINSTALL_SH)], env=env, capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"uninstall.sh failed:\n{proc.stdout}\n{proc.stderr}"
+        assert shell_link.is_symlink() and menu_link.is_symlink(), "uninstall replaced a symlink"
+        assert shell_link.resolve() == real_shell.resolve() and menu_link.resolve() == real_menu.resolve()
+        assert "hex.panel" not in real_shell.read_text(encoding="utf-8")
+        assert "setup.default.dictation.hex" not in real_menu.read_text(encoding="utf-8")
+        assert "// mine" in real_menu.read_text(encoding="utf-8")
+        assert not leftovers(dotfiles) and not leftovers(cfg / "omarchy")
+        assert not list((cfg / "omarchy").glob("*.bak.*")), "backups belong next to the real file"
+    checks += 1
+
+    # 19. A config that cannot be replaced without breaking something (a hard
+    #     link, or a filesystem without atomic exchange) stops the uninstall
+    #     before anything changes.
+    for problem in ("hardlink", "no-exchange"):
+        with tempfile.TemporaryDirectory(prefix=f"hex-uninstall-{problem}-") as raw_tmp:
+            tmp = Path(raw_tmp)
+            env = isolated_env(tmp)
+            cfg = seed_installed(env)
+            shell_json = cfg / "omarchy" / "shell.json"
+            before = shell_json.read_text(encoding="utf-8")
+            if problem == "hardlink":
+                os.link(shell_json, tmp / "dotfiles-copy.json")
+            else:
+                # Make every renameat2 exchange fail as on a filesystem without support.
+                shim = tmp / "no_exchange"
+                shim.mkdir()
+                (shim / "sitecustomize.py").write_text(
+                    "import ctypes\n"
+                    "class _Libc:\n"
+                    "    def __init__(self, *a, **k): pass\n"
+                    "    renameat2 = None\n"
+                    "ctypes.CDLL = _Libc\n",
+                    encoding="utf-8",
+                )
+                env["PYTHONPATH"] = str(shim)
+            proc = subprocess.run([str(UNINSTALL_SH)], env=env, capture_output=True, text=True, check=False)
+            assert proc.returncode != 0, f"uninstall.sh must refuse ({problem})"
+            assert "left untouched" in proc.stderr, proc.stderr
+            assert shell_json.read_text(encoding="utf-8") == before
+            assert_still_installed(env, cfg)
+            assert not leftovers(cfg / "omarchy")
+    checks += 1
 
     # 14. The safe-publish helper is identical in every script that writes configs.
     blocks = []

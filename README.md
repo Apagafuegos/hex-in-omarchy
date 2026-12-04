@@ -81,6 +81,12 @@ omarchy plugin remove hex.panel
 
 If you also ran the dictation integration installer, run its uninstaller instead. It first validates `shell.json` and the menu extension (changing nothing if either is invalid), then discards any active Hex dictation, stops Hex being Omarchy's default dictation backend, and puts Hex's Launch at Login setting back to what it was before the integration turned it on. If any of those steps fails it stops with nothing removed, and re-running it picks up where it left off. Only after that does it update the config files and remove the widget, the dictation adapters, and the menu entry. Config files are always rebuilt from their current contents and replaced only if nobody edited them in the meantime, keeping their owner, group, mode and ACL:
 
+- **Symlinks are followed.** If `shell.json` or the menu extension is a link into your dotfiles, the real file is updated and the link stays a link.
+- **Access is set before content is written.** Each replacement is staged next to the real file and gets that file's exact owner, group, ACL and mode while it is still empty. If any of these can't be read or reproduced, the file is left untouched.
+- **No save is lost.** The replacement and the live file swap places in one atomic step (`renameat2` `RENAME_EXCHANGE`). The file swapped out must be the exact file and revision the change was built from. If someone saved in between, the swap is undone and the change is rebuilt on top of their save. The original is kept as `<name>.bak.<timestamp>`.
+- **The check runs first.** A config that can't be replaced safely (a hard-linked file, or a filesystem without atomic exchange) is reported before anything is changed. This also applies to `install.sh` and `omarchy-install-dictation-hex`.
+
+
 ```bash
 ~/.config/omarchy/plugins/hex.panel/scripts/uninstall.sh
 # Or also switch back to Superwhisper:
