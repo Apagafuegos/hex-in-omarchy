@@ -692,6 +692,77 @@ def main() -> int:
             assert not leftovers(cfg / "omarchy")
     checks += 1
 
+
+    # 20. Access tightened on the live file while the replacement is being
+    #     staged is never undone by the publish: the change is rebuilt with the
+    #     new owner/group/mode/ACL.
+    restrictions = ["mode"] + (["acl"] if has_acl_tools else [])
+    for restriction in restrictions:
+        with tempfile.TemporaryDirectory(prefix=f"hex-safe-publish-restrict-{restriction}-") as raw_tmp:
+            tmp = Path(raw_tmp)
+            live = tmp / "shell.json"
+            live.write_text('{"a": 1}\n', encoding="utf-8")
+            live.chmod(0o644)
+            if restriction == "acl":
+                subprocess.run(["setfacl", "-m", "u:root:r", str(live)], check=True)
+            real_write_all = sp["_write_all"]
+            fired = []
+
+            def restricting_write_all(fd, data, _real=real_write_all, _fired=fired, _r=restriction, _live=live):
+                if not _fired:
+                    _fired.append(True)
+                    if _r == "mode":
+                        _live.chmod(0o600)
+                    else:
+                        subprocess.run(["setfacl", "-x", "u:root", str(_live)], check=True)
+                _real(fd, data)
+
+            sp["_write_all"] = restricting_write_all
+            try:
+                assert sp["update_config"](live, add_key("b")) is True
+            finally:
+                sp["_write_all"] = real_write_all
+            assert fired
+            assert json.loads(live.read_text(encoding="utf-8")) == {"a": 1, "b": True}
+            if restriction == "mode":
+                assert stat.S_IMODE(live.stat().st_mode) == 0o600, oct(live.stat().st_mode)
+            else:
+                assert "user:root" not in acl_text(live), acl_text(live)
+                assert stat.S_IMODE(live.stat().st_mode) == 0o644
+            assert not leftovers(tmp), leftovers(tmp)
+    checks += 1
+
+    # 21. A save that lands while an interrupted publish is being rolled back is
+    #     not moved away or hidden: the newest save ends up live (with the change
+    #     rebuilt on top), the superseded one is kept as a backup, and no file is
+    #     left under a temporary name.
+    with tempfile.TemporaryDirectory(prefix="hex-safe-publish-rollback-race-") as raw_tmp:
+        tmp = Path(raw_tmp)
+        live = tmp / "shell.json"
+        live.write_text('{"a": 1}\n', encoding="utf-8")
+        real_exchange = sp["_exchange"]
+        calls = []
+
+        def rollback_racing_exchange(a, b, _real=real_exchange, _calls=calls, _tmp=tmp, _live=live):
+            _calls.append((a, b))
+            if len(_calls) in (1, 2):
+                side = _tmp / "editor-save"
+                side.write_text(json.dumps({"a": 1, "user": len(_calls)}) + "\n", encoding="utf-8")
+                os.replace(side, _live)  # save 1 before the publish swap, save 2 before the rollback swap
+            _real(a, b)
+
+        sp["_exchange"] = rollback_racing_exchange
+        try:
+            assert sp["update_config"](live, add_key("hex")) is True
+        finally:
+            sp["_exchange"] = real_exchange
+        final = json.loads(live.read_text(encoding="utf-8"))
+        assert final == {"a": 1, "user": 2, "hex": True}, final
+        kept = [json.loads(b.read_text(encoding="utf-8")) for b in tmp.glob("shell.json.bak.*")]
+        assert {"a": 1, "user": 1} in kept, kept
+        assert not leftovers(tmp), leftovers(tmp)
+    checks += 1
+
     # 14. The safe-publish helper is identical in every script that writes configs.
     blocks = []
     for script in (INSTALL_SH, UNINSTALL_SH, ACTIVATE_BIN):

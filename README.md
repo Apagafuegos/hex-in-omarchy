@@ -83,7 +83,7 @@ If you also ran the dictation integration installer, run its uninstaller instead
 
 - **Symlinks are followed.** If `shell.json` or the menu extension is a link into your dotfiles, the real file is updated and the link stays a link.
 - **Access is set before content is written.** Each replacement is staged next to the real file and gets that file's exact owner, group, ACL and mode while it is still empty. If any of these can't be read or reproduced, the file is left untouched.
-- **No save is lost.** The replacement and the live file swap places in one atomic step (`renameat2` `RENAME_EXCHANGE`). The file swapped out must be the exact file and revision the change was built from. If someone saved in between, the swap is undone and the change is rebuilt on top of their save. The original is kept as `<name>.bak.<timestamp>`.
+- **No save is lost.** The replacement and the live file swap places in one atomic step (`renameat2` `RENAME_EXCHANGE`). What comes out is checked *after* the swap: it must be exactly the file the change was built from, with the same bytes, owner, group, mode and ACL. If it isn't, someone saved or changed permissions in between, so it is swapped straight back in, and each further swap is checked the same way until the newest save is live. Then the change is rebuilt on top of it. Nothing anyone else wrote is deleted or left under a temporary name; the original and any superseded save are kept as `<name>.bak.<timestamp>`.
 - **The check runs first.** A config that can't be replaced safely (a hard-linked file, or a filesystem without atomic exchange) is reported before anything is changed. This also applies to `install.sh` and `omarchy-install-dictation-hex`.
 
 
