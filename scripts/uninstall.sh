@@ -84,7 +84,9 @@ mode, shell_path, menu_path, restore = sys.argv[1], Path(sys.argv[2]), Path(sys.
 #     or sees a pending termination signal, the prior live revision is swapped
 #     straight back into place (never demoted to a backup while leaving an
 #     uncommitted revision live), and any still-newer save that landed
-#     meanwhile stays live.
+#     meanwhile stays live. A first-time creation is tracked as published as
+#     soon as its link becomes live and is withdrawn if the parent-directory
+#     sync or the pre-commit signal check fails.
 #   * Nothing anyone else wrote is deleted or left under a temporary name: once
 #     committed, regular-file bytes are copied into a fresh private backup inode
 #     (<name>.bak.<timestamp>) without mutating the displaced inode or any other
@@ -290,6 +292,19 @@ class _Entry:
         if (st.st_dev, st.st_ino) != (self.stat.st_dev, self.stat.st_ino):
             return False
         if _state(os.fstat(self.fd)) != _state(self.stat):
+            return False
+        cur_acl = _read_acl(self.fd, self.label, strict=strict)
+        if cur_acl is _UNREADABLE or self.acl is _UNREADABLE or cur_acl != self.acl:
+            return False
+        return _read_all(self.fd) == self.data
+
+    def matches_published(self, st, strict=False):
+        """Like `matches`, but tolerates the extra hard link that made this file live."""
+        if self.fd is None:
+            return False
+        if (st.st_dev, st.st_ino) != (self.stat.st_dev, self.stat.st_ino):
+            return False
+        if _state(os.fstat(self.fd))[:-1] != _state(self.stat)[:-1]:
             return False
         cur_acl = _read_acl(self.fd, self.label, strict=strict)
         if cur_acl is _UNREADABLE or self.acl is _UNREADABLE or cur_acl != self.acl:
@@ -764,11 +779,29 @@ def _recover_live(stage_fd, target_dir_fd, target_name, staged):
             entry.close()
 
 
+def _withdraw_created_link(target_dir_fd, target_name, staged):
+    """Remove a first-time published link if it is still our unchanged staged file."""
+    try:
+        st = os.lstat(target_name, dir_fd=target_dir_fd)
+    except FileNotFoundError:
+        return False
+    try:
+        ours = staged.matches_published(st, strict=False)
+    except OSError:
+        ours = False
+    if not ours:
+        return False
+    os.unlink(target_name, dir_fd=target_dir_fd)
+    _fsync_dir_fd(target_dir_fd)
+    return True
+
+
 def _publish(snap, data):
     _check_publishable(snap)
     target, target_dir_fd, target_name = snap.target, snap.dir_fd, snap.name
     stage_fd, stage_name, staged = _stage(snap, data)
     committed = False
+    published = False
     swapped = False
     recovered = False
     cleaned = False
@@ -826,7 +859,12 @@ def _publish(snap, data):
                         )
                     except FileExistsError:
                         raise ConfigChanged(str(target))
+                    published = True
+                    if _term_signal_pending():
+                        raise _Interrupted()
                     _fsync_dir_fd(target_dir_fd)
+                    if _term_signal_pending():
+                        raise _Interrupted()
                     committed = True
                 else:
                     try:
@@ -862,6 +900,11 @@ def _publish(snap, data):
                     _fsync_dir_fd(target_dir_fd)
                     committed = True
             except BaseException:
+                if published and not committed:
+                    try:
+                        _withdraw_created_link(target_dir_fd, target_name, staged)
+                    except BaseException:
+                        pass
                 if swapped and not committed and not recovered:
                     try:
                         _recover_live(stage_fd, target_dir_fd, target_name, staged)

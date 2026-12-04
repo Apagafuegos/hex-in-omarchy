@@ -1188,6 +1188,37 @@ def main() -> int:
         assert not leftovers(tmp)
     checks += 1
 
+    # 29. A first-time creation links the new config live before syncing the
+    #     parent directory. If that sync fails, the link is withdrawn again and
+    #     the failure is reported without leaving the new configuration active.
+    with tempfile.TemporaryDirectory(prefix="hex-safe-publish-create-sync-fail-") as raw_tmp:
+        tmp = Path(raw_tmp)
+        live = tmp / "shell.json"
+        real_fsync = sp["_fsync_dir_fd"]
+        calls = []
+
+        def failing_fsync(fd, _real=real_fsync, _calls=calls):
+            _calls.append(fd)
+            if len(_calls) == 1:
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return _real(fd)
+
+        sp["_fsync_dir_fd"] = failing_fsync
+        try:
+            try:
+                sp["update_config"](live, lambda raw: '{"a": 1}\n')
+            except OSError as exc:
+                assert exc.errno == errno.EIO, exc
+            else:
+                raise AssertionError("update_config must fail when the creation sync fails")
+        finally:
+            sp["_fsync_dir_fd"] = real_fsync
+        assert calls
+        assert not live.exists(), "failed first-time creation left the new config live"
+        assert not list(tmp.glob("shell.json.bak.*"))
+        assert not leftovers(tmp)
+    checks += 1
+
     # 25. Uninstall does not rewrite an already-clean shell.json and refuses non-object 'bar'.
     with tempfile.TemporaryDirectory(prefix="hex-uninstall-clean-shell-") as raw_tmp:
         tmp = Path(raw_tmp)
