@@ -67,9 +67,12 @@ mode, path = sys.argv[1], Path(sys.argv[2])
 #     uncommitted revision live), and any still-newer save that landed
 #     meanwhile stays live.
 #   * Nothing anyone else wrote is deleted or left under a temporary name: once
-#     committed, the displaced original (or any superseded concurrent save) is
-#     privatized inside the 0700 staging directory and kept as
-#     <name>.bak.<timestamp>.
+#     committed, verified regular-file bytes from the displaced original (or any
+#     superseded concurrent save) are copied into a fresh private backup inode
+#     (<name>.bak.<timestamp>) without mutating the displaced inode or any other
+#     hard links to it. Displaced symlinks are never followed or linked as live
+#     symlinks (their target text is recorded in a fresh private .symlink note),
+#     and other non-regular file types are handled without following them.
 import contextlib
 import ctypes
 import errno
@@ -298,8 +301,9 @@ class _Snapshot:
                 except ConfigChanged:
                     continue
                 except OSError as exc:
-                    if exc.errno != errno.ELOOP:  # ELOOP: became a symlink after it was resolved
-                        raise
+                    if exc.errno == errno.ELOOP:  # became a symlink after it was resolved
+                        raise ConfigChanged(str(target))
+                    raise
             _fail(target, "kept changing while it was being read")
         except BaseException:
             os.close(self.dir_fd)
@@ -412,34 +416,106 @@ def _stage(snap, data):
         raise
 
 
-def _privatize_backup(stage_fd, stage_entry, target):
-    """Strip group/other/ACL access from a regular file while still inside the 0700
-    staging directory so a visible backup can never retain withdrawn access."""
-    st = os.lstat(stage_entry, dir_fd=stage_fd)
-    if not stat.S_ISREG(st.st_mode):
-        return
-    bfd = os.open(stage_entry, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=stage_fd)
+def _write_private_backup(stage_fd, target_dir_fd, target, data, owner_uid, private_mode, suffix=""):
+    """Write `data` into a fresh, strictly private backup inode inside the 0700
+    staging directory, fsync it, and link it into `target_dir_fd`."""
+    backup_tmp = f"backup.{secrets.token_hex(4)}"
+    dst_fd = None
+    created = False
     try:
-        fst = os.fstat(bfd)
-        if not stat.S_ISREG(fst.st_mode):
-            return
-        _set_private_access(bfd, fst.st_uid, stat.S_IMODE(fst.st_mode) & 0o600, target)
-    finally:
-        os.close(bfd)
+        dst_fd = os.open(
+            backup_tmp,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=stage_fd,
+        )
+        created = True
+        _set_private_access(dst_fd, os.geteuid(), 0o600, target)
+        _write_all(dst_fd, data)
+        os.fsync(dst_fd)
+        final_mode = private_mode & 0o600
+        if owner_uid != os.geteuid() or final_mode != 0o600:
+            _set_private_access(dst_fd, owner_uid, final_mode, target)
+        os.close(dst_fd)
+        dst_fd = None
+        stamp = int(time.time())
+        for n in range(1000):
+            backup_name = f"{target.name}.bak.{stamp}" + (f".{n}" if n else "") + suffix
+            try:
+                os.link(
+                    backup_tmp,
+                    backup_name,
+                    src_dir_fd=stage_fd,
+                    dst_dir_fd=target_dir_fd,
+                    follow_symlinks=False,
+                )
+            except FileExistsError:
+                continue
+            os.unlink(backup_tmp, dir_fd=stage_fd)
+            created = False
+            return target.with_name(backup_name)
+        raise FileExistsError(f"no free backup name for {target}")
+    except BaseException:
+        if dst_fd is not None:
+            os.close(dst_fd)
+        if created:
+            try:
+                os.unlink(backup_tmp, dir_fd=stage_fd)
+            except OSError:
+                pass
+        raise
 
 
-def _keep_as_backup(stage_fd, stage_entry, target_dir_fd, target):
-    _privatize_backup(stage_fd, stage_entry, target)
-    stamp = int(time.time())
-    for n in range(1000):
-        backup_name = f"{target.name}.bak.{stamp}" + (f".{n}" if n else "")
-        try:
-            os.link(stage_entry, backup_name, src_dir_fd=stage_fd, dst_dir_fd=target_dir_fd)
-        except FileExistsError:
-            continue
+def _keep_as_backup(stage_fd, stage_entry, target_dir_fd, target, verified_entry=None):
+    """Preserve a displaced entry without mutating its inode or following non-regular types.
+
+    * Regular file: copy verified bytes into a fresh private (<= 0600, no ACL)
+      backup inode and unlink the displaced entry, leaving any other hard links
+      to the displaced inode completely untouched.
+    * Symlink: read its raw target with O_NOFOLLOW/readlink and record it in a
+      fresh private regular file (<name>.bak.<ts>.symlink); never link a live
+      symlink into the target directory.
+    * Directory: leave untouched inside the private 0700 staging directory.
+    * Other special files (FIFO, socket, device): unlink without opening/following.
+    """
+    st = os.lstat(stage_entry, dir_fd=stage_fd)
+    if stat.S_ISREG(st.st_mode):
+        if (
+            verified_entry is not None
+            and verified_entry.fd is not None
+            and (st.st_dev, st.st_ino) == (verified_entry.stat.st_dev, verified_entry.stat.st_ino)
+        ):
+            data = verified_entry.data
+            owner_uid = verified_entry.stat.st_uid
+            private_mode = stat.S_IMODE(verified_entry.stat.st_mode) & 0o600
+        else:
+            src_fd = os.open(
+                stage_entry,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                dir_fd=stage_fd,
+            )
+            try:
+                src_st = os.fstat(src_fd)
+                if not stat.S_ISREG(src_st.st_mode):
+                    return None
+                data = _read_all(src_fd)
+                owner_uid = src_st.st_uid if os.geteuid() == 0 else os.geteuid()
+                private_mode = stat.S_IMODE(src_st.st_mode) & 0o600
+            finally:
+                os.close(src_fd)
+        backup = _write_private_backup(stage_fd, target_dir_fd, target, data, owner_uid, private_mode)
         os.unlink(stage_entry, dir_fd=stage_fd)
-        return target.with_name(backup_name)
-    raise FileExistsError(f"no free backup name for {target}")
+        return backup
+    if stat.S_ISLNK(st.st_mode):
+        link_target = os.readlink(stage_entry, dir_fd=stage_fd)
+        note = b"symlink -> " + os.fsencode(link_target) + b"\n"
+        backup = _write_private_backup(stage_fd, target_dir_fd, target, note, os.geteuid(), 0o600, suffix=".symlink")
+        os.unlink(stage_entry, dir_fd=stage_fd)
+        return backup
+    if stat.S_ISDIR(st.st_mode):
+        return None
+    os.unlink(stage_entry, dir_fd=stage_fd)
+    return None
 
 
 def _check_publishable(snap):
@@ -554,7 +630,7 @@ def _publish(snap, data):
                     if snap.stat is None:
                         os.unlink(_STAGE_NAME, dir_fd=stage_fd)
                     else:
-                        _keep_as_backup(stage_fd, _STAGE_NAME, target_dir_fd, target)
+                        _keep_as_backup(stage_fd, _STAGE_NAME, target_dir_fd, target, verified_entry=snap.entry)
                         _fsync_dir_fd(target_dir_fd)
                 else:
                     is_ours = False
@@ -583,7 +659,13 @@ def _publish(snap, data):
                     raise _Interrupted()
                 if snap.stat is None:
                     try:
-                        os.link(_STAGE_NAME, target_name, src_dir_fd=stage_fd, dst_dir_fd=target_dir_fd)
+                        os.link(
+                            _STAGE_NAME,
+                            target_name,
+                            src_dir_fd=stage_fd,
+                            dst_dir_fd=target_dir_fd,
+                            follow_symlinks=False,
+                        )
                     except FileExistsError:
                         raise ConfigChanged(str(target))
                     _fsync_dir_fd(target_dir_fd)
@@ -804,7 +886,9 @@ if [[ ! -f $state_file ]]; then
     mkdir -p "$state_dir"
     tmp_state=$(mktemp "$state_dir/.launch-at-login.XXXXXX")
     printf '%s\n' "$previous_login" > "$tmp_state"
-    mv -f "$tmp_state" "$state_file"
+    # Keep the first recorded state if another run raced to create it.
+    ln "$tmp_state" "$state_file" 2>/dev/null || true
+    rm -f -- "$tmp_state"
     tmp_state=""
   fi
 fi

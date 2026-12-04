@@ -530,6 +530,7 @@ def main() -> int:
                     subprocess.run(["setfacl", "-m", "u:root:r,g::-", str(live)], check=True)
                 # A default ACL that a careless stage would inherit and widen.
                 subprocess.run(["setfacl", "-d", "-m", "u:root:rwx,g::rwx,o::rwx", str(tmp)], check=True)
+                orig_ino = live.stat().st_ino
                 want_mode = live_mode & 0o600
 
                 write_states = []
@@ -579,6 +580,7 @@ def main() -> int:
                 assert not _has_acl(live), acl_text(live)
                 backups = list(tmp.glob("shell.json.bak.*"))
                 assert len(backups) == 1
+                assert backups[0].stat().st_ino != orig_ino, "backup must be copied into a fresh private inode"
                 assert stat.S_IMODE(backups[0].stat().st_mode) == want_mode, oct(backups[0].stat().st_mode)
                 assert not _has_acl(backups[0]), acl_text(backups[0])
                 assert not leftovers(tmp)
@@ -999,6 +1001,107 @@ def main() -> int:
             for b in backups:
                 assert (stat.S_IMODE(b.stat().st_mode) & 0o077) == 0, oct(b.stat().st_mode)
                 assert "user:root" not in acl_text(b), acl_text(b)
+            assert not leftovers(tmp)
+    checks += 1
+
+    # 26. Copying a displaced regular file into a fresh private backup inode
+    #     never mutates the displaced inode or any other hard links to it.
+    if has_acl_tools:
+        groups = [g for g in os.getgroups() if g != os.getgid()]
+        with tempfile.TemporaryDirectory(prefix="hex-safe-publish-hardlink-backup-") as raw_tmp:
+            tmp = Path(raw_tmp)
+            live = tmp / "shell.json"
+            live.write_text('{"a": 1}\n', encoding="utf-8")
+            peer = tmp / "peer-hardlink.json"
+            real_exchange = sp["_exchange"]
+            calls = []
+            peer_before = []
+
+            def hardlink_race(da, na, db, nb, _real=real_exchange, _calls=calls, _tmp=tmp, _live=live, _peer=peer, _pb=peer_before):
+                _calls.append((da, na, db, nb))
+                if len(_calls) == 1:
+                    side = _tmp / "hardlinked-save"
+                    side.write_text('{"a": 1, "user": 1}\n', encoding="utf-8")
+                    if groups:
+                        os.chown(side, -1, groups[0])
+                    side.chmod(0o644)
+                    subprocess.run(["setfacl", "-m", "u:root:r", str(side)], check=True)
+                    os.link(side, _peer)
+                    _pb.append((_peer.stat().st_ino, _peer.stat().st_gid, stat.S_IMODE(_peer.stat().st_mode), acl_text(_peer)))
+                    os.replace(side, _live)
+                elif len(_calls) == 2:
+                    side2 = _tmp / "newer-save"
+                    side2.write_text('{"a": 1, "user": 2}\n', encoding="utf-8")
+                    os.replace(side2, _live)
+                _real(da, na, db, nb)
+
+            sp["_exchange"] = hardlink_race
+            try:
+                assert sp["update_config"](live, add_key("hex")) is True
+            finally:
+                sp["_exchange"] = real_exchange
+            assert peer_before
+            peer_after = (peer.stat().st_ino, peer.stat().st_gid, stat.S_IMODE(peer.stat().st_mode), acl_text(peer))
+            assert peer_after == peer_before[0], f"hard link peer was mutated: {peer_before[0]} -> {peer_after}"
+            baks = [b for b in tmp.glob("shell.json.bak.*") if b.is_file() and not b.is_symlink()]
+            assert len(baks) >= 1
+            user1_baks = [b for b in baks if json.loads(b.read_text(encoding="utf-8")) == {"a": 1, "user": 1}]
+            assert len(user1_baks) == 1, baks
+            assert user1_baks[0].stat().st_ino != peer.stat().st_ino, "backup reused displaced hard-linked inode"
+            assert (stat.S_IMODE(user1_baks[0].stat().st_mode) & 0o077) == 0
+            assert "user:root" not in acl_text(user1_baks[0])
+            assert not leftovers(tmp)
+    checks += 1
+
+    # 27. Non-regular displaced entries (symlinks, FIFOs) are never followed or
+    #     linked into the target directory as live symlinks or special files.
+    for nonreg_kind in ("symlink", "fifo"):
+        with tempfile.TemporaryDirectory(prefix=f"hex-safe-publish-nonreg-{nonreg_kind}-") as raw_tmp:
+            tmp = Path(raw_tmp)
+            live = tmp / "shell.json"
+            live.write_text('{"a": 1}\n', encoding="utf-8")
+            secret = tmp / "external-target.txt"
+            secret.write_text("do-not-touch\n", encoding="utf-8")
+            secret.chmod(0o644)
+            if has_acl_tools:
+                subprocess.run(["setfacl", "-m", "u:root:r", str(secret)], check=True)
+            secret_before = (stat.S_IMODE(secret.stat().st_mode), acl_text(secret) if has_acl_tools else "")
+
+            real_exchange = sp["_exchange"]
+            calls = []
+
+            def nonreg_race(da, na, db, nb, _real=real_exchange, _calls=calls, _tmp=tmp, _live=live, _kind=nonreg_kind, _secret=secret):
+                _calls.append((da, na, db, nb))
+                if len(_calls) == 1:
+                    side = _tmp / "nonreg-entry"
+                    if _kind == "symlink":
+                        side.symlink_to(_secret)
+                    else:
+                        os.mkfifo(side, 0o644)
+                    os.replace(side, _live)
+                elif len(_calls) == 2:
+                    side2 = _tmp / "newer-save"
+                    side2.write_text('{"a": 1, "user": 2}\n', encoding="utf-8")
+                    os.replace(side2, _live)
+                _real(da, na, db, nb)
+
+            sp["_exchange"] = nonreg_race
+            try:
+                assert sp["update_config"](live, add_key("hex")) is True
+            finally:
+                sp["_exchange"] = real_exchange
+            assert json.loads(live.read_text(encoding="utf-8")) == {"a": 1, "user": 2, "hex": True}
+            for b in tmp.glob("shell.json.bak.*"):
+                bst = os.lstat(b)
+                assert stat.S_ISREG(bst.st_mode), f"backup is not a regular file: {b} ({oct(bst.st_mode)})"
+                assert (stat.S_IMODE(bst.st_mode) & 0o077) == 0, oct(bst.st_mode)
+                if has_acl_tools:
+                    assert "user:root" not in acl_text(b), acl_text(b)
+            if nonreg_kind == "symlink":
+                sym_notes = list(tmp.glob("shell.json.bak.*.symlink"))
+                assert len(sym_notes) == 1
+                assert str(secret) in sym_notes[0].read_text(encoding="utf-8")
+                assert (stat.S_IMODE(secret.stat().st_mode), acl_text(secret) if has_acl_tools else "") == secret_before
             assert not leftovers(tmp)
     checks += 1
 
