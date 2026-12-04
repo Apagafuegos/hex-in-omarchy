@@ -471,7 +471,9 @@ def main() -> int:
         assert "setup.default.dictation.hex" not in menu_after
     checks += 1
 
-    # 13. Replacements and backups keep the live file's group, mode and access ACL.
+    # 13. Replacements and backups stay strictly private (owner-only, no
+    #     group/other bits, no access ACL), never widening or retaining earlier
+    #     group/ACL permissions.
     if shutil.which("setfacl") and shutil.which("getfacl"):
         groups = [g for g in os.getgroups() if g != os.getgid()]
         with tempfile.TemporaryDirectory(prefix="hex-uninstall-acl-") as raw_tmp:
@@ -484,18 +486,25 @@ def main() -> int:
             shell_json.chmod(0o640)
             subprocess.run(["setfacl", "-m", "u:root:r", str(shell_json)], check=True)
 
-            def access(p: Path) -> tuple[int, int, str]:
-                acl = subprocess.run(["getfacl", "-cp", str(p)], capture_output=True, text=True, check=True).stdout
-                return p.stat().st_gid, stat.S_IMODE(p.stat().st_mode), acl
+            def assert_strictly_private(p: Path) -> None:
+                st = p.stat()
+                assert (stat.S_IMODE(st.st_mode) & 0o077) == 0, f"{p} has group/other bits: {oct(stat.S_IMODE(st.st_mode))}"
+                assert st.st_gid == os.getegid(), f"{p} retained non-primary gid {st.st_gid}"
+                try:
+                    os.getxattr(p, "system.posix_acl_access")
+                    raise AssertionError(f"{p} retained an access ACL: {acl_text(p)}")
+                except OSError as exc:
+                    assert exc.errno in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP), exc
 
-            before = access(shell_json)
             old_backups = set(shell_json.parent.glob("shell.json.bak.*"))
             proc = subprocess.run([str(UNINSTALL_SH)], env=env, capture_output=True, text=True, check=False)
             assert proc.returncode == 0, f"uninstall.sh failed:\n{proc.stdout}\n{proc.stderr}"
             assert "hex.panel" not in shell_json.read_text(encoding="utf-8")
-            assert access(shell_json) == before, f"access changed: {before} -> {access(shell_json)}"
+            assert_strictly_private(shell_json)
             backups = set(shell_json.parent.glob("shell.json.bak.*")) - old_backups
-            assert len(backups) == 1 and all(access(b) == before for b in backups), "backup widened access"
+            assert len(backups) == 1, backups
+            for b in backups:
+                assert_strictly_private(b)
             assert old_backups <= set(shell_json.parent.glob("shell.json.bak.*")), "earlier backup overwritten"
         checks += 1
 
@@ -503,26 +512,25 @@ def main() -> int:
     sp = load_safe_publish()
     has_acl_tools = bool(shutil.which("setfacl") and shutil.which("getfacl"))
 
-    # 15. Staging stays strictly private (0600, no ACL, inside a 0700 private
-    #     staging directory with no access ACL) throughout writing AND the
-    #     atomic exchange — even under a widening directory default ACL. The
-    #     target's checked owner, group, mode and ACL are applied only after
-    #     post-swap verification confirms the displaced live file was unchanged.
+    # 15. Staging, the published replacement, and the visible backup ALL stay
+    #     strictly private (owner-only <= 0600, no ACL, staged inside a 0700
+    #     dir with no ACL) — even under a widening directory default ACL, and
+    #     owner read-only (0400) is never widened to 0600.
     if has_acl_tools:
         groups = [g for g in os.getgroups() if g != os.getgid()]
-        for live_acl in (True, False):
+        for live_mode, live_acl in ((0o640, True), (0o640, False), (0o440, True)):
             with tempfile.TemporaryDirectory(prefix="hex-safe-publish-private-") as raw_tmp:
                 tmp = Path(raw_tmp)
                 live = tmp / "shell.json"
                 live.write_text('{"a": 1}\n', encoding="utf-8")
                 if groups:
                     os.chown(live, -1, groups[0])
-                live.chmod(0o640)
+                live.chmod(live_mode)
                 if live_acl:
                     subprocess.run(["setfacl", "-m", "u:root:r,g::-", str(live)], check=True)
                 # A default ACL that a careless stage would inherit and widen.
                 subprocess.run(["setfacl", "-d", "-m", "u:root:rwx,g::rwx,o::rwx", str(tmp)], check=True)
-                want = (live.stat().st_gid, stat.S_IMODE(live.stat().st_mode), acl_text(live))
+                want_mode = live_mode & 0o600
 
                 write_states = []
                 exchange_states = []
@@ -565,9 +573,14 @@ def main() -> int:
                     sp["_write_all"] = real_write_all
                     sp["_exchange"] = real_exchange
                 assert write_states and all(s == (0o600, False, 0o700, False) for s in write_states), write_states
-                assert exchange_states and all(s == (0o600, False, 0o700, False) for s in exchange_states), exchange_states
+                assert exchange_states and all(s == (want_mode, False, 0o700, False) for s in exchange_states), exchange_states
                 assert json.loads(live.read_text(encoding="utf-8")) == {"a": 1, "b": True}
-                assert (live.stat().st_gid, stat.S_IMODE(live.stat().st_mode), acl_text(live)) == want
+                assert stat.S_IMODE(live.stat().st_mode) == want_mode, oct(live.stat().st_mode)
+                assert not _has_acl(live), acl_text(live)
+                backups = list(tmp.glob("shell.json.bak.*"))
+                assert len(backups) == 1
+                assert stat.S_IMODE(backups[0].stat().st_mode) == want_mode, oct(backups[0].stat().st_mode)
+                assert not _has_acl(backups[0]), acl_text(backups[0])
                 assert not leftovers(tmp)
         checks += 1
 
@@ -721,11 +734,12 @@ def main() -> int:
             assert not leftovers(cfg / "omarchy")
     checks += 1
 
-    # 20. Access tightened on the live file — either during staging OR right
-    #     before the atomic exchange — is never undone, and staged bytes are
-    #     never readable under the earlier broader mode or ACL.
+    # 20. Access tightened on the live file — during staging, right before the
+    #     atomic exchange, OR right after the atomic exchange — is never undone,
+    #     staged bytes are never readable under the earlier broader mode or ACL,
+    #     and the visible backup never retains the withdrawn access.
     restrictions = ["mode"] + (["acl"] if has_acl_tools else [])
-    for timing in ("staging", "pre-exchange"):
+    for timing in ("staging", "pre-exchange", "post-exchange"):
         for restriction in restrictions:
             with tempfile.TemporaryDirectory(prefix=f"hex-safe-publish-restrict-{timing}-{restriction}-") as raw_tmp:
                 tmp = Path(raw_tmp)
@@ -741,7 +755,7 @@ def main() -> int:
 
                 def tighten(_r=restriction, _live=live):
                     if _r == "mode":
-                        _live.chmod(0o600)
+                        _live.chmod(0o400)
                     else:
                         subprocess.run(["setfacl", "-x", "u:root", str(_live)], check=True)
 
@@ -773,6 +787,9 @@ def main() -> int:
                         finally:
                             os.close(fd_check)
                     _real(da, na, db, nb)
+                    if _timing == "post-exchange" and not _fired:
+                        _fired.append(True)
+                        tighten()
 
                 sp["_write_all"] = restricting_write_all
                 sp["_exchange"] = restricting_exchange
@@ -785,10 +802,15 @@ def main() -> int:
                 assert not exposed, f"staged bytes exposed under old access ({timing}/{restriction}): {exposed}"
                 assert json.loads(live.read_text(encoding="utf-8")) == {"a": 1, "b": True}
                 if restriction == "mode":
-                    assert stat.S_IMODE(live.stat().st_mode) == 0o600, oct(live.stat().st_mode)
+                    assert stat.S_IMODE(live.stat().st_mode) == 0o400, oct(live.stat().st_mode)
                 else:
                     assert "user:root" not in acl_text(live), acl_text(live)
-                    assert stat.S_IMODE(live.stat().st_mode) == 0o644
+                    assert stat.S_IMODE(live.stat().st_mode) == 0o600, oct(live.stat().st_mode)
+                backups = list(tmp.glob("shell.json.bak.*"))
+                assert len(backups) == 1
+                assert (stat.S_IMODE(backups[0].stat().st_mode) & 0o077) == 0, oct(backups[0].stat().st_mode)
+                if has_acl_tools:
+                    assert "user:root" not in acl_text(backups[0]), acl_text(backups[0])
                 assert not leftovers(tmp), leftovers(tmp)
     checks += 1
 
@@ -943,40 +965,41 @@ def main() -> int:
         assert not leftovers(tmp), leftovers(tmp)
     checks += 1
 
-    # 24. If applying checked access fails AFTER the swap and verification pass,
-    #     the staged fd is reset private and the prior live revision is recovered.
-    with tempfile.TemporaryDirectory(prefix="hex-safe-publish-access-fail-") as raw_tmp:
-        tmp = Path(raw_tmp)
-        live = tmp / "shell.json"
-        live.write_text('{"a": 1}\n', encoding="utf-8")
-        live.chmod(0o640)
-        if has_acl_tools:
-            subprocess.run(["setfacl", "-m", "u:root:r", str(live)], check=True)
-        orig_ino = live.stat().st_ino
-        orig_acl = acl_text(live) if has_acl_tools else ""
-        real_copy = sp["_copy_access"]
+    # 24. A superseded concurrent save kept as a backup during rollback is ALSO
+    #     privatized before becoming visible in the target directory, and if
+    #     privatizing a backup fails, no un-privatized .bak file is exposed.
+    if has_acl_tools:
+        with tempfile.TemporaryDirectory(prefix="hex-safe-publish-backup-private-") as raw_tmp:
+            tmp = Path(raw_tmp)
+            live = tmp / "shell.json"
+            live.write_text('{"a": 1}\n', encoding="utf-8")
+            real_exchange = sp["_exchange"]
+            calls = []
 
-        def failing_copy(fd, snap):
-            sp["_reset_private"](fd)
-            sp["_fail"](snap.target, "simulated post-swap access failure")
+            def acl_rollback_race(da, na, db, nb, _real=real_exchange, _calls=calls, _tmp=tmp, _live=live):
+                _calls.append((da, na, db, nb))
+                if len(_calls) in (1, 2):
+                    side = _tmp / "editor-save"
+                    side.write_text(json.dumps({"a": 1, "user": len(_calls)}) + "\n", encoding="utf-8")
+                    side.chmod(0o644)
+                    subprocess.run(["setfacl", "-m", "u:root:r", str(side)], check=True)
+                    os.replace(side, _live)
+                _real(da, na, db, nb)
 
-        sp["_copy_access"] = failing_copy
-        try:
+            sp["_exchange"] = acl_rollback_race
             try:
-                sp["update_config"](live, add_key("b"))
-            except SystemExit as exc:
-                assert "left untouched" in str(exc), exc
-            else:
-                raise AssertionError("update_config must fail when post-swap _copy_access fails")
-        finally:
-            sp["_copy_access"] = real_copy
-        assert live.read_text(encoding="utf-8") == '{"a": 1}\n'
-        assert live.stat().st_ino == orig_ino
-        assert stat.S_IMODE(live.stat().st_mode) == 0o640
-        if has_acl_tools:
-            assert acl_text(live) == orig_acl
-        assert not list(tmp.glob("*.bak.*"))
-        assert not leftovers(tmp)
+                assert sp["update_config"](live, add_key("hex")) is True
+            finally:
+                sp["_exchange"] = real_exchange
+            assert json.loads(live.read_text(encoding="utf-8")) == {"a": 1, "user": 2, "hex": True}
+            assert (stat.S_IMODE(live.stat().st_mode) & 0o077) == 0
+            assert "user:root" not in acl_text(live)
+            backups = list(tmp.glob("shell.json.bak.*"))
+            assert backups
+            for b in backups:
+                assert (stat.S_IMODE(b.stat().st_mode) & 0o077) == 0, oct(b.stat().st_mode)
+                assert "user:root" not in acl_text(b), acl_text(b)
+            assert not leftovers(tmp)
     checks += 1
 
     # 25. Uninstall does not rewrite an already-clean shell.json and refuses non-object 'bar'.

@@ -51,22 +51,25 @@ mode, path = sys.argv[1], Path(sys.argv[2])
 #   * The live file is opened once and fingerprinted: inode, size, mtime, link
 #     count, owner, group, mode, access ACL and exact bytes. The change is
 #     built from those bytes.
-#   * Staging stays strictly private inside a 0700 (no access ACL) staging
-#     directory with an owner-only (no group/other/ACL) file until post-swap
-#     verification proves the displaced live file was unchanged. Even under a
-#     concurrent access revocation, staged bytes are never readable under an
-#     earlier ACL or broader mode.
+#   * Staging stays strictly private inside a 0700 (no access/default ACL)
+#     staging directory with an owner-only (<= 0600, no group/other/ACL) staged
+#     file. Because a concurrent permission restriction cannot be distinguished
+#     atomically across a separate post-swap ACL restoration, neither the
+#     replacement nor any visible backup ever restores or retains broader
+#     group/other/ACL access: both are kept owner-only private (<= 0600, no
+#     ACL) before ever becoming visible in the target directory.
 #   * Termination signals (SIGINT/SIGTERM/SIGHUP) are deferred across the
-#     atomic exchange, verification, access application and recovery window.
-#     After a pre-check, renameat2(RENAME_EXCHANGE) swaps the private staged
-#     file into place and judges what came out. If verification fails, raises
-#     an error, sees a pending termination signal, or applying checked access
-#     fails, the prior live revision is swapped straight back into place (never
-#     demoted to a backup while leaving an uncommitted revision live), and any
-#     still-newer save that landed meanwhile stays live.
+#     atomic exchange, verification, recovery and cleanup window. After a
+#     pre-check, renameat2(RENAME_EXCHANGE) swaps the private staged file into
+#     place and judges what came out. If verification fails, raises an error,
+#     or sees a pending termination signal, the prior live revision is swapped
+#     straight back into place (never demoted to a backup while leaving an
+#     uncommitted revision live), and any still-newer save that landed
+#     meanwhile stays live.
 #   * Nothing anyone else wrote is deleted or left under a temporary name: once
-#     committed, the untouched original (or any superseded concurrent save) is
-#     kept as <name>.bak.<timestamp>.
+#     committed, the displaced original (or any superseded concurrent save) is
+#     privatized inside the 0700 staging directory and kept as
+#     <name>.bak.<timestamp>.
 import contextlib
 import ctypes
 import errno
@@ -165,20 +168,27 @@ def _read_acl(fd, label, strict=True):
         return _UNREADABLE
 
 
-def _reset_private(fd):
-    """Best-effort return an fd to owner-only 0600 with no access ACL."""
+def _set_private_access(fd, owner_uid, private_mode, label):
+    """Restrict `fd` to owner-only access (`private_mode <= 0o600`, no ACL) and verify."""
+    private_mode &= 0o600
     try:
-        os.removexattr(fd, ACL_XATTR)
-    except OSError:
-        pass
-    try:
-        os.fchmod(fd, 0o600)
-    except OSError:
-        pass
-    try:
-        os.fchown(fd, -1, os.getegid())
-    except OSError:
-        pass
+        os.fchown(fd, owner_uid, os.getegid())
+        try:
+            os.removexattr(fd, ACL_XATTR)
+        except OSError as exc:
+            if exc.errno not in _NO_ACL:
+                raise
+        os.fchmod(fd, private_mode)
+    except OSError as exc:
+        _fail(label, f"private owner-only access could not be set ({exc.strerror})")
+    st = os.fstat(fd)
+    if (
+        st.st_uid != owner_uid
+        or stat.S_IMODE(st.st_mode) != private_mode
+        or (stat.S_IMODE(st.st_mode) & 0o077) != 0
+        or _read_acl(fd, label) is not None
+    ):
+        _fail(label, "private owner-only access could not be verified")
 
 
 class _Entry:
@@ -256,18 +266,6 @@ class _Entry:
             return False
         return _read_all(self.fd) == self.data
 
-    def refresh_access(self):
-        """Update expected access metadata after our own best-effort reset to private."""
-        if self.fd is None:
-            return
-        try:
-            cur_st = os.fstat(self.fd)
-            if cur_st.st_size == self.stat.st_size and cur_st.st_mtime_ns == self.stat.st_mtime_ns and _read_all(self.fd) == self.data:
-                self.stat = cur_st
-                self.acl = _read_acl(self.fd, self.label, strict=False)
-        except OSError:
-            pass
-
     def close(self):
         if self.fd is not None:
             os.close(self.fd)
@@ -329,8 +327,8 @@ class _Snapshot:
             self.dir_fd = None
 
 
-def _open_private_stage_dir(target_dir_fd, target, keep_default_acl=False):
-    """Create a private 0700 staging directory with no access ACL inside `target_dir_fd`."""
+def _open_private_stage_dir(target_dir_fd, target):
+    """Create a private 0700 staging directory with no access or default ACL inside `target_dir_fd`."""
     name = target.name
     for _ in range(100):
         stage_name = f".{name}.stage.{secrets.token_hex(6)}"
@@ -345,14 +343,9 @@ def _open_private_stage_dir(target_dir_fd, target, keep_default_acl=False):
                 os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
                 dir_fd=target_dir_fd,
             )
-            try:
-                os.removexattr(stage_fd, ACL_XATTR)
-            except OSError as exc:
-                if exc.errno not in _NO_ACL:
-                    raise
-            if not keep_default_acl:
+            for attr in (ACL_XATTR, DEFAULT_ACL_XATTR):
                 try:
-                    os.removexattr(stage_fd, DEFAULT_ACL_XATTR)
+                    os.removexattr(stage_fd, attr)
                 except OSError as exc:
                     if exc.errno not in _NO_ACL:
                         raise
@@ -376,81 +369,32 @@ def _open_private_stage_dir(target_dir_fd, target, keep_default_acl=False):
     raise FileExistsError(f"no free staging directory name for {target}")
 
 
-def _copy_access(fd, snap):
-    """Apply the verified snapshot's exact owner, group, ACL and mode to `fd`."""
-    src, acl = snap.entry.stat, snap.entry.acl
-    try:
-        os.fchown(fd, src.st_uid, src.st_gid)
-        if acl is not None:
-            # One step: sets the ACL and the matching rwx permission bits together.
-            os.setxattr(fd, ACL_XATTR, acl)
-            if stat.S_IMODE(src.st_mode) & 0o7000:
-                os.fchmod(fd, stat.S_IMODE(src.st_mode))
-        else:
-            try:
-                os.removexattr(fd, ACL_XATTR)
-            except OSError as exc:
-                if exc.errno not in _NO_ACL:
-                    raise
-            os.fchmod(fd, stat.S_IMODE(src.st_mode))
-    except OSError as exc:
-        _reset_private(fd)
-        _fail(snap.target, f"its owner, group, mode and ACL could not be reproduced ({exc.strerror})")
-    st = os.fstat(fd)
-    if (
-        (st.st_uid, st.st_gid) != (src.st_uid, src.st_gid)
-        or stat.S_IMODE(st.st_mode) != stat.S_IMODE(src.st_mode)
-        or _read_acl(fd, snap.target) != acl
-    ):
-        _reset_private(fd)
-        _fail(snap.target, "its owner, group, mode and ACL could not be reproduced exactly")
-
-
 def _stage(snap, data):
-    """Write `data` into a strictly private staging directory beside the target.
+    """Write `data` into a strictly private owner-only file inside a 0700 staging directory.
 
-    For existing files, the staged file stays owner-only (no group/other/ACL)
-    throughout staging and the atomic swap; checked access is applied only
-    after post-swap verification confirms the displaced live file was unchanged.
+    The staged file never carries group, other or ACL permissions during staging
+    or after publish, so concurrent permission restrictions cannot be undone or
+    bypassed.
     """
-    is_new = snap.stat is None
-    stage_fd, stage_name = _open_private_stage_dir(snap.dir_fd, snap.target, keep_default_acl=is_new)
+    stage_fd, stage_name = _open_private_stage_dir(snap.dir_fd, snap.target)
     fd = None
     created = False
     try:
-        open_mode = 0o666 if is_new else 0o600
         fd = os.open(
             _STAGE_NAME,
             os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-            open_mode,
+            0o600,
             dir_fd=stage_fd,
         )
         created = True
-        if not is_new:
-            try:
-                os.removexattr(fd, ACL_XATTR)
-            except OSError as exc:
-                if exc.errno not in _NO_ACL:
-                    raise
-            os.fchmod(fd, 0o600)
-            st = os.fstat(fd)
-            if (
-                st.st_uid != os.geteuid()
-                or stat.S_IMODE(st.st_mode) != 0o600
-                or _read_acl(fd, snap.target) is not None
-            ):
-                _fail(snap.target, "staged file could not be kept private")
+        _set_private_access(fd, os.geteuid(), 0o600, snap.target)
         _write_all(fd, data)
         os.fsync(fd)
-        if not is_new:
+        if snap.stat is not None:
+            owner_uid = snap.stat.st_uid
             private_mode = stat.S_IMODE(snap.stat.st_mode) & 0o600
-            try:
-                if snap.stat.st_uid != os.geteuid():
-                    os.fchown(fd, snap.stat.st_uid, os.getegid())
-                if private_mode != 0o600:
-                    os.fchmod(fd, private_mode)
-            except OSError as exc:
-                _fail(snap.target, f"its owner, group, mode and ACL could not be reproduced ({exc.strerror})")
+            if owner_uid != os.geteuid() or private_mode != 0o600:
+                _set_private_access(fd, owner_uid, private_mode, snap.target)
         return stage_fd, stage_name, _Entry(fd, snap.target)
     except BaseException:
         if fd is not None:
@@ -468,7 +412,24 @@ def _stage(snap, data):
         raise
 
 
+def _privatize_backup(stage_fd, stage_entry, target):
+    """Strip group/other/ACL access from a regular file while still inside the 0700
+    staging directory so a visible backup can never retain withdrawn access."""
+    st = os.lstat(stage_entry, dir_fd=stage_fd)
+    if not stat.S_ISREG(st.st_mode):
+        return
+    bfd = os.open(stage_entry, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=stage_fd)
+    try:
+        fst = os.fstat(bfd)
+        if not stat.S_ISREG(fst.st_mode):
+            return
+        _set_private_access(bfd, fst.st_uid, stat.S_IMODE(fst.st_mode) & 0o600, target)
+    finally:
+        os.close(bfd)
+
+
 def _keep_as_backup(stage_fd, stage_entry, target_dir_fd, target):
+    _privatize_backup(stage_fd, stage_entry, target)
     stamp = int(time.time())
     for n in range(1000):
         backup_name = f"{target.name}.bak.{stamp}" + (f".{n}" if n else "")
@@ -494,13 +455,13 @@ def _probe(snap):
     _check_publishable(snap)
     if snap.stat is None:
         return
-    stage_fd, stage_name = _open_private_stage_dir(snap.dir_fd, snap.target, keep_default_acl=False)
+    stage_fd, stage_name = _open_private_stage_dir(snap.dir_fd, snap.target)
     fd_a = fd_b = None
     created = []
     try:
         fd_a = os.open("a", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=stage_fd)
         created.append("a")
-        _copy_access(fd_a, snap)
+        _set_private_access(fd_a, snap.stat.st_uid, stat.S_IMODE(snap.stat.st_mode) & 0o600, snap.target)
         fd_b = os.open("b", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=stage_fd)
         created.append("b")
         _exchange(stage_fd, "a", stage_fd, "b")
@@ -567,28 +528,6 @@ def _recover_live(stage_fd, target_dir_fd, target_name, staged):
             pass
         for entry in held:
             entry.close()
-
-
-def _apply_checked_access(staged, snap, post_swap_ctime):
-    """Apply the verified snapshot's access metadata to the live staged inode,
-    unless another process already replaced or modified it after the swap."""
-    cur_st = os.fstat(staged.fd)
-    if cur_st.st_nlink == 0:
-        return
-    cur_acl = _read_acl(staged.fd, snap.target, strict=False)
-    if (
-        cur_st.st_ctime_ns != post_swap_ctime
-        or (cur_st.st_size, cur_st.st_mtime_ns, cur_st.st_uid, cur_st.st_gid, cur_st.st_mode)
-        != (staged.stat.st_size, staged.stat.st_mtime_ns, staged.stat.st_uid, staged.stat.st_gid, staged.stat.st_mode)
-        or cur_acl is _UNREADABLE
-        or cur_acl != staged.acl
-    ):
-        return
-    try:
-        _copy_access(staged.fd, snap)
-    except BaseException:
-        staged.refresh_access()
-        raise
 
 
 def _publish(snap, data):
@@ -668,7 +607,6 @@ def _publish(snap, data):
                             _fail(target, "its filesystem cannot swap files atomically (renameat2 RENAME_EXCHANGE)")
                         raise
                     swapped = True
-                    post_swap_ctime = os.fstat(staged.fd).st_ctime_ns
 
                     displaced_st = os.lstat(_STAGE_NAME, dir_fd=stage_fd)
                     if not snap.entry.matches(displaced_st, strict=True):
@@ -681,7 +619,6 @@ def _publish(snap, data):
                         recovered = True
                         raise _Interrupted()
 
-                    _apply_checked_access(staged, snap, post_swap_ctime)
                     _fsync_dir_fd(target_dir_fd)
                     committed = True
             except BaseException:
