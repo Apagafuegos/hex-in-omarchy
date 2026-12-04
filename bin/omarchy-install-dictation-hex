@@ -25,6 +25,21 @@ if [[ -z $hex_bin ]]; then
   exit 1
 fi
 
+# Remember the user's Launch at Login setting the first time we change it, so
+# scripts/uninstall.sh can put it back exactly as it was.
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/hex-omarchy"
+state_file="$state_dir/launch-at-login.before"
+if [[ ! -f $state_file ]]; then
+  previous_login=$("$hex_bin" launch-at-login --json 2>/dev/null \
+    | python3 -c 'import json,sys; m=str(json.load(sys.stdin).get("message","")).strip().lower(); print("on" if m.endswith(" on") else "off" if m.endswith(" off") else "")' 2>/dev/null || true)
+  if [[ $previous_login == "on" || $previous_login == "off" ]]; then
+    mkdir -p "$state_dir"
+    tmp_state=$(mktemp "$state_dir/.launch-at-login.XXXXXX")
+    printf '%s\n' "$previous_login" > "$tmp_state"
+    mv -f "$tmp_state" "$state_file"
+  fi
+fi
+
 # Start Hex and keep it launching at login so dictation is ready after login.
 "$hex_bin" launch-at-login on >/dev/null 2>&1 || true
 "$hex_bin" start >/dev/null 2>&1

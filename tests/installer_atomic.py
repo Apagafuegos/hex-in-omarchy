@@ -93,10 +93,55 @@ def make_stub_bin(bin_dir: Path, name: str, body: str = "#!/usr/bin/env bash\nex
     target.chmod(target.stat().st_mode | stat.S_IEXEC)
 
 
+HEX_STUB = """#!/usr/bin/env bash
+# Records every call; keeps a fake Launch at Login state in $HEX_LOGIN_FILE.
+printf '%s\\n' "$*" >> "$HEX_LOG"
+if [[ $1 == launch-at-login ]]; then
+  if [[ ${2:-} == on || ${2:-} == off ]]; then
+    printf '%s\\n' "$2" > "$HEX_LOGIN_FILE"
+  else
+    state=$(cat "$HEX_LOGIN_FILE" 2>/dev/null || echo off)
+    printf '{"version":4,"status":"done","message":"Launch at login is %s","changed":false}\\n' "$state"
+  fi
+fi
+exit 0
+"""
+
+
+def hex_calls(env: dict[str, str]) -> list[str]:
+    log = Path(env["HEX_LOG"])
+    return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+
+def seed_installed(env: dict[str, str], login_before: str = "off") -> Path:
+    """Run the real installer (with activation) into an isolated home; return the config dir."""
+    cfg = Path(env["XDG_CONFIG_HOME"])
+    (cfg / "omarchy").mkdir(parents=True, exist_ok=True)
+    (cfg / "omarchy" / "shell.json").write_text(
+        json.dumps({"bar": {"layout": {"right": [{"id": "omarchy.tray"}, {"id": "omarchy.audio"}]}}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    Path(env["HEX_LOGIN_FILE"]).write_text(login_before + "\n", encoding="utf-8")
+    proc = subprocess.run([str(INSTALL_SH)], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"install.sh failed:\n{proc.stdout}\n{proc.stderr}"
+    assert Path(env["HEX_LOGIN_FILE"]).read_text(encoding="utf-8").strip() == "on"
+    Path(env["HEX_LOG"]).unlink(missing_ok=True)
+    return cfg
+
+
+def assert_still_installed(env: dict[str, str], cfg: Path) -> None:
+    local_bin = Path(env["HOME"]) / ".local" / "bin"
+    assert (local_bin / "omarchy-dictation-hex").is_file(), "adapter removed before validation succeeded"
+    assert (local_bin / "omarchy-install-dictation-hex").is_file()
+    assert (cfg / "omarchy" / "plugins" / "hex.panel").is_dir()
+    assert (cfg / "omarchy" / "defaults" / "dictation").read_text(encoding="utf-8") == "hex\n"
+    assert not any("launch-at-login" in c for c in hex_calls(env)), "Hex state changed before validation succeeded"
+
+
 def isolated_env(tmp: Path) -> dict[str, str]:
     fake_bin = tmp / "fake-bin"
     fake_bin.mkdir(parents=True, exist_ok=True)
-    make_stub_bin(fake_bin, "hex")
+    make_stub_bin(fake_bin, "hex", HEX_STUB)
     make_stub_bin(fake_bin, "omarchy-shell")
     make_stub_bin(fake_bin, "omarchy-restart-hyprctl")
     make_stub_bin(fake_bin, "hyprctl")
@@ -107,7 +152,10 @@ def isolated_env(tmp: Path) -> dict[str, str]:
     return {
         "HOME": str(tmp / "home"),
         "XDG_CONFIG_HOME": str(tmp / "config"),
+        "XDG_STATE_HOME": str(tmp / "state"),
         "PATH": clean_path,
+        "HEX_LOG": str(tmp / "hex.log"),
+        "HEX_LOGIN_FILE": str(tmp / "hex-login"),
     }
 
 
@@ -245,6 +293,82 @@ def main() -> int:
         assert not list(shell_json.parent.glob("*.tmp"))
         assert not list(shell_json.parent.glob("*.bak.*"))
         checks += 1
+
+    # 7. Uninstall with an invalid shell.json or menu extension changes NOTHING:
+    #    adapters, plugin, default backend and Hex settings all stay in place.
+    for broken in ("shell", "menu"):
+        with tempfile.TemporaryDirectory(prefix=f"hex-uninstall-bad-{broken}-") as raw_tmp:
+            tmp = Path(raw_tmp)
+            env = isolated_env(tmp)
+            cfg = seed_installed(env)
+            if broken == "shell":
+                target = cfg / "omarchy" / "shell.json"
+                bad = '{"bar": {broken'
+            else:
+                target = cfg / "omarchy" / "extensions" / "omarchy-menu.jsonc"
+                bad = '{\n  "setup.default.dictation.hex": {"label": "Hex"},\n  "broken": [1,\n'
+            target.write_text(bad, encoding="utf-8")
+            proc = subprocess.run([str(UNINSTALL_SH)], env=env, capture_output=True, text=True, check=False)
+            assert proc.returncode != 0, f"uninstall.sh should refuse invalid {broken} config"
+            assert target.read_text(encoding="utf-8") == bad
+            assert_still_installed(env, cfg)
+            assert not list(target.parent.glob("*.tmp")), "staged temp files must be cleaned up"
+    checks += 1
+
+    # 8. Uninstall hands dictation off from Hex before removing the adapters:
+    #    active capture discarded, default cleared, Launch at Login restored.
+    for login_before in ("off", "on"):
+        with tempfile.TemporaryDirectory(prefix=f"hex-uninstall-handoff-{login_before}-") as raw_tmp:
+            tmp = Path(raw_tmp)
+            env = isolated_env(tmp)
+            cfg = seed_installed(env, login_before)
+            proc = subprocess.run([str(UNINSTALL_SH)], env=env, capture_output=True, text=True, check=False)
+            assert proc.returncode == 0, f"uninstall.sh failed:\n{proc.stdout}\n{proc.stderr}"
+            calls = hex_calls(env)
+            assert "dictation cancel" in calls, calls
+            assert f"launch-at-login {login_before}" in calls, calls
+            assert Path(env["HEX_LOGIN_FILE"]).read_text(encoding="utf-8").strip() == login_before
+            assert not (cfg / "omarchy" / "defaults" / "dictation").exists(), "default backend still points at Hex"
+            assert not (Path(env["XDG_STATE_HOME"]) / "hex-omarchy").exists()
+            local_bin = Path(env["HOME"]) / ".local" / "bin"
+            assert not (local_bin / "omarchy-dictation-hex").exists()
+            assert not (cfg / "omarchy" / "plugins" / "hex.panel").exists()
+    checks += 1
+
+    # 9. --restore-superwhisper switches the backend while the Hex adapter still exists,
+    #    and a failed switch leaves the Hex integration fully installed.
+    for outcome in ("ok", "fail"):
+        with tempfile.TemporaryDirectory(prefix=f"hex-uninstall-restore-{outcome}-") as raw_tmp:
+            tmp = Path(raw_tmp)
+            env = isolated_env(tmp)
+            cfg = seed_installed(env)
+            probe = tmp / "adapter-present-during-switch"
+            make_stub_bin(
+                tmp / "fake-bin",
+                "omarchy-install-dictation-superwhisper",
+                "#!/usr/bin/env bash\n"
+                f'[[ -x "$HOME/.local/bin/omarchy-dictation-hex" ]] && touch "{probe}"\n'
+                + ('printf "superwhisper\\n" > "$XDG_CONFIG_HOME/omarchy/defaults/dictation"\nexit 0\n'
+                   if outcome == "ok" else "exit 1\n"),
+            )
+            proc = subprocess.run(
+                [str(UNINSTALL_SH), "--restore-superwhisper"], env=env, capture_output=True, text=True, check=False
+            )
+            assert probe.exists(), "Superwhisper switch must run before the Hex adapter is removed"
+            if outcome == "ok":
+                assert proc.returncode == 0, f"uninstall.sh failed:\n{proc.stdout}\n{proc.stderr}"
+                default = (cfg / "omarchy" / "defaults" / "dictation").read_text(encoding="utf-8")
+                assert default == "superwhisper\n"
+                shell_after = json.loads((cfg / "omarchy" / "shell.json").read_text(encoding="utf-8"))
+                assert {"id": "superwhisper.panel"} in shell_after["bar"]["layout"]["right"]
+                assert not (Path(env["HOME"]) / ".local" / "bin" / "omarchy-dictation-hex").exists()
+            else:
+                assert proc.returncode != 0
+                assert_still_installed(env, cfg)
+                shell_after = json.loads((cfg / "omarchy" / "shell.json").read_text(encoding="utf-8"))
+                assert {"id": "hex.panel"} in shell_after["bar"]["layout"]["right"]
+                assert not list((cfg / "omarchy").glob("*.tmp"))
+    checks += 1
 
     print(json.dumps({"installer_atomic_checks": checks, "failed": 0}))
     return 0

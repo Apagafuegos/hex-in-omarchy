@@ -79,7 +79,7 @@ If you only installed the bar widget:
 omarchy plugin remove hex.panel
 ```
 
-If you also ran the dictation integration installer, run its uninstaller instead. It removes the widget, the dictation adapters, and the menu entry:
+If you also ran the dictation integration installer, run its uninstaller instead. It first validates `shell.json` and the menu extension (changing nothing if either is invalid), then discards any active Hex dictation, stops Hex being Omarchy's default dictation backend, and puts Hex's Launch at Login setting back to what it was before the integration turned it on. Only after that does it update the config files atomically and remove the widget, the dictation adapters, and the menu entry:
 
 ```bash
 ~/.config/omarchy/plugins/hex.panel/scripts/uninstall.sh
